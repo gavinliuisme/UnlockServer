@@ -93,9 +93,9 @@
                             </Style>
                         </Border.Style>
                     </Border>
-                    <StackPanel Grid.Column="1" Margin="12,10,8,10">
+                    <StackPanel x:Name="StatusTextHost" Grid.Column="1" Margin="12,10,8,10" SizeChanged="StatusTextHost_SizeChanged">
                         <TextBlock Text="当前状态" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"/>
-                        <TextBlock Text="{Binding CurrentRssi}" FontSize="16" FontWeight="SemiBold" Margin="0,3,0,0" TextWrapping="Wrap">
+                        <TextBlock x:Name="CurrentStatusText" FontSize="16" FontWeight="SemiBold" Margin="0,3,0,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis">
                             <TextBlock.Style>
                                 <Style TargetType="TextBlock">
                                     <Setter Property="Foreground" Value="{StaticResource ErrorBrush}"/>
@@ -208,6 +208,7 @@
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <Border Width="28" Height="28" CornerRadius="14" Margin="0,0,10,0" VerticalAlignment="Center">
                                                 <Border.Style>
@@ -233,15 +234,43 @@
                                                     </Ellipse.Style>
                                                 </Ellipse>
                                             </Border>
-                                            <StackPanel Grid.Column="1">
-                                                <TextBlock Text="{Binding DisplayName}" Foreground="{StaticResource TextPrimaryBrush}" FontWeight="Medium" FontSize="13"/>
-                                                <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
+                                            <Grid Grid.Column="1" VerticalAlignment="Center">
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                </Grid.RowDefinitions>
+                                                <TextBlock Text="{Binding DisplayName}" Foreground="{StaticResource TextPrimaryBrush}" FontWeight="Medium" FontSize="13" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                                           Visibility="{Binding IsRenaming, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Inverse}"/>
+                                                <TextBox Text="{Binding RenameDraft, UpdateSourceTrigger=PropertyChanged}"
+                                                         FontSize="13" Padding="6,2" Height="26" VerticalContentAlignment="Center"
+                                                         Style="{StaticResource ModernTextBoxStyle}"
+                                                         Visibility="{Binding IsRenaming, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                         IsVisibleChanged="DeviceNameBox_IsVisibleChanged"
+                                                         LostFocus="DeviceNameBox_LostFocus">
+                                                    <TextBox.InputBindings>
+                                                        <KeyBinding Key="Enter"
+                                                                    Command="{Binding DataContext.CommitRenameCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                    CommandParameter="{Binding}"/>
+                                                        <KeyBinding Key="Escape"
+                                                                    Command="{Binding DataContext.CancelRenameCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                    CommandParameter="{Binding}"/>
+                                                    </TextBox.InputBindings>
+                                                </TextBox>
+                                                <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,3,0,0">
                                                     <TextBlock Text="{Binding TypeLabel}" FontSize="10" Foreground="{StaticResource TextDisabledBrush}"/>
                                                     <TextBlock Text="  ·  " FontSize="10" Foreground="{StaticResource TextDisabledBrush}"/>
                                                     <TextBlock Text="{Binding Address}" FontSize="10" Foreground="{StaticResource TextDisabledBrush}"/>
                                                 </StackPanel>
-                                            </StackPanel>
-                                            <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="8,0">
+                                            </Grid>
+                                            <TextBlock Grid.Column="2"
+                                                       Text="{Binding BatteryText}"
+                                                       FontSize="12"
+                                                       FontWeight="Medium"
+                                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                                       VerticalAlignment="Center"
+                                                       Margin="8,0"
+                                                       Visibility="{Binding HasBattery, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                            <StackPanel Grid.Column="3" VerticalAlignment="Center" Margin="8,0">
                                                 <TextBlock Text="{Binding StatusText}" FontSize="11" HorizontalAlignment="Right">
                                                     <TextBlock.Style>
                                                         <Style TargetType="TextBlock">
@@ -256,9 +285,17 @@
                                                 </TextBlock>
                                                 <CheckBox Content="启用" IsChecked="{Binding Enabled}" Style="{StaticResource ToggleSwitchStyle}" FontSize="11" Margin="0,6,0,0"/>
                                             </StackPanel>
-                                            <Button Grid.Column="3" Content="移除" Style="{StaticResource GhostButtonStyle}"
-                                                    Command="{Binding DataContext.RemoveDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                    CommandParameter="{Binding}" VerticalAlignment="Center"/>
+                                            <StackPanel Grid.Column="4" VerticalAlignment="Center">
+                                                <Button Content="改名" Style="{StaticResource GhostButtonStyle}"
+                                                        Padding="8,2" FontSize="12" HorizontalAlignment="Center"
+                                                        Visibility="{Binding IsRenaming, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Inverse}"
+                                                        Command="{Binding DataContext.BeginRenameCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}"/>
+                                                <Button Content="移除" Style="{StaticResource GhostButtonStyle}"
+                                                        Padding="8,2" FontSize="12" HorizontalAlignment="Center"
+                                                        Command="{Binding DataContext.RemoveDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}"/>
+                                            </StackPanel>
                                         </Grid>
                                     </DataTemplate>
                                 </ListBox.ItemTemplate>
@@ -288,14 +325,9 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="*"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
-                        <TextBlock Text="本机解锁" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"/>
-                        <TextBlock Grid.Row="1" Text="填写 Windows 登录密码（不是 PIN），启用后锁屏可直接解开。"
+                        <TextBlock Text="自动登录" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"/>
+                        <TextBlock Grid.Row="1" Text="填写当前 Windows 登录密码（不是 PIN）。启用后，靠近设备会在锁屏界面自动登录。"
                                    FontSize="11" Foreground="{StaticResource TextDisabledBrush}" TextWrapping="Wrap" Margin="0,4,0,8"/>
                         <Grid Grid.Row="2" Margin="0,0,0,8">
                             <Grid.ColumnDefinitions>
@@ -325,9 +357,7 @@
                                 </Style>
                             </TextBlock.Style>
                         </TextBlock>
-                        <CheckBox Grid.Row="4" Content="优先使用本机解锁" Style="{StaticResource ToggleSwitchStyle}"
-                                  IsChecked="{Binding Settings.UseLocalUnlock}" FontSize="12" Margin="0,0,0,8"/>
-                        <Grid Grid.Row="5" Height="36">
+                        <Grid Grid.Row="4" Height="36">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="8"/>
@@ -345,19 +375,6 @@
                                     Command="{Binding TestUnlockCommand}"
                                     IsEnabled="{Binding CanTestUnlock}" Padding="0" Height="36"/>
                         </Grid>
-                        <TextBlock Grid.Row="7" Text="备用远程服务" FontSize="13" FontWeight="SemiBold"
-                                   Foreground="{StaticResource TextPrimaryBrush}" Margin="0,14,0,4"/>
-                        <Grid Grid.Row="8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="10"/>
-                                <ColumnDefinition Width="120"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBox Text="{Binding Settings.ServerIp, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource ModernTextBoxStyle}"/>
-                            <TextBox Grid.Column="2" Text="{Binding Settings.ServerPort, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource ModernTextBoxStyle}"/>
-                        </Grid>
-                        <Button Grid.Row="9" Content="测试远程服务" Style="{StaticResource SecondaryButtonStyle}"
-                                Command="{Binding TestServerCommand}" Padding="10,7" Margin="0,8,0,0" HorizontalAlignment="Left"/>
                     </Grid>
                 </Border>
 
@@ -367,12 +384,14 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="12"/>
+                            <RowDefinition Height="6"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="8"/>
+                            <RowDefinition Height="6"/>
                             <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="8"/>
+                            <RowDefinition Height="6"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="6"/>
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
@@ -386,6 +405,7 @@
                             <CheckBox Content="空闲时才锁定" Style="{StaticResource ToggleSwitchStyle}" IsChecked="{Binding Settings.LockOnlyWhenIdle}" FontSize="12" Margin="0,0,0,8"/>
                             <CheckBox Content="有信号时仍锁屏" Style="{StaticResource ToggleSwitchStyle}" IsChecked="{Binding Settings.LockWhenSeen}" FontSize="12" Margin="0,0,12,0"
                                       ToolTip="开启「不干预手动解锁」后，只要蓝牙曾经在旁边，信号断开仍会自动锁屏"/>
+                            <CheckBox Content="低电量提醒" Style="{StaticResource ToggleSwitchStyle}" IsChecked="{Binding Settings.LowBatteryNotify}" FontSize="12"/>
                         </UniformGrid>
 
                         <TextBlock Grid.Row="3" Text="时间与信号" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextDisabledBrush}" Margin="2,0,0,8"/>
@@ -448,6 +468,17 @@
                                         <TextBlock Text="dB" Style="{StaticResource SettingUnitStyle}" Margin="4,0,8,0"/>
                                         <TextBox Text="{Binding Settings.PresenceTimeout, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource SettingValueBoxStyle}" Width="36"/>
                                         <TextBlock Text="秒" Style="{StaticResource SettingUnitStyle}"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </UniformGrid>
+                        <UniformGrid Grid.Row="10" Columns="2">
+                            <Border Style="{StaticResource SettingFieldStyle}" Margin="0,0,6,0">
+                                <Grid>
+                                    <TextBlock Text="低电量阈值" Style="{StaticResource SettingLabelStyle}"/>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <TextBox Text="{Binding Settings.LowBatteryPercent, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource SettingValueBoxStyle}" Width="36"/>
+                                        <TextBlock Text="%" Style="{StaticResource SettingUnitStyle}"/>
                                     </StackPanel>
                                 </Grid>
                             </Border>

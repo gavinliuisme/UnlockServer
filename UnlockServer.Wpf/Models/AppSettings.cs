@@ -8,8 +8,6 @@ namespace UnlockServer.Models
     /// </summary>
     public class AppSettings : ViewModelBase
     {
-        private string _serverIp = "127.0.0.1";
-        private int _serverPort = 2084;
         private string _username = "";
         private string _password = "";
         private int _rssiThreshold = -70;
@@ -29,26 +27,9 @@ namespace UnlockServer.Models
         private int _hysteresisDb = 8;
         private int _presenceTimeout = 8;
         private bool _requireAllDevices;
-        private bool _useLocalUnlock = true;
+        private bool _lowBatteryNotify;
+        private int _lowBatteryPercent = 20;
         private List<BoundDevice> _devices = new List<BoundDevice>();
-
-        /// <summary>
-        /// 服务器IP
-        /// </summary>
-        public string ServerIp
-        {
-            get => _serverIp;
-            set => SetProperty(ref _serverIp, value);
-        }
-
-        /// <summary>
-        /// 服务器端口
-        /// </summary>
-        public int ServerPort
-        {
-            get => _serverPort;
-            set => SetProperty(ref _serverPort, value);
-        }
 
         /// <summary>
         /// 用户名
@@ -216,10 +197,16 @@ namespace UnlockServer.Models
             set => SetProperty(ref _requireAllDevices, value);
         }
 
-        public bool UseLocalUnlock
+        public bool LowBatteryNotify
         {
-            get => _useLocalUnlock;
-            set => SetProperty(ref _useLocalUnlock, value);
+            get => _lowBatteryNotify;
+            set => SetProperty(ref _lowBatteryNotify, value);
+        }
+
+        public int LowBatteryPercent
+        {
+            get => _lowBatteryPercent;
+            set => SetProperty(ref _lowBatteryPercent, value < 1 || value > 100 ? 20 : value);
         }
 
         public List<BoundDevice> Devices

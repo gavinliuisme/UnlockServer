@@ -14,6 +14,10 @@ namespace UnlockServer.Models
         private short _rssi = -100;
         private bool _isInRange;
         private string _statusText = "等待中";
+        private int? _batteryPercent;
+        private int _chargeState;
+        private bool _isRenaming;
+        private string _renameDraft = "";
 
         [DataMember]
         public string Name
@@ -54,11 +58,7 @@ namespace UnlockServer.Models
         public short Rssi
         {
             get => _rssi;
-            set
-            {
-                if (SetProperty(ref _rssi, value))
-                    OnPropertyChanged(nameof(RssiDisplay));
-            }
+            set => SetProperty(ref _rssi, value);
         }
 
         public bool IsInRange
@@ -73,11 +73,58 @@ namespace UnlockServer.Models
             set => SetProperty(ref _statusText, value);
         }
 
+        public int? BatteryPercent
+        {
+            get => _batteryPercent;
+            set
+            {
+                if (SetProperty(ref _batteryPercent, value))
+                {
+                    OnPropertyChanged(nameof(HasBattery));
+                    OnPropertyChanged(nameof(BatteryText));
+                }
+            }
+        }
+
+        public int ChargeState
+        {
+            get => _chargeState;
+            set
+            {
+                if (SetProperty(ref _chargeState, value))
+                    OnPropertyChanged(nameof(BatteryText));
+            }
+        }
+
+        public bool IsRenaming
+        {
+            get => _isRenaming;
+            set => SetProperty(ref _isRenaming, value);
+        }
+
+        public string RenameDraft
+        {
+            get => _renameDraft;
+            set => SetProperty(ref _renameDraft, value);
+        }
+
+        public bool HasBattery => _batteryPercent.HasValue;
+
+        public string BatteryText
+        {
+            get
+            {
+                if (!_batteryPercent.HasValue) return "";
+                var percent = _batteryPercent.Value;
+                if (_chargeState == 1) return percent + "% 充电中";
+                if (_chargeState == 2) return percent + "% 已充满";
+                return percent + "%";
+            }
+        }
+
         public string DisplayName => string.IsNullOrWhiteSpace(Name) ? (Address ?? "未命名") : Name;
 
         public string TypeLabel => BluetoothType == 1 ? "经典" : "BLE";
-
-        public string RssiDisplay => Rssi > -100 ? $"{Rssi} dBm" : "--";
 
         public string NormalizedAddress => BluetoothDiscover.NormalizeAddress(Address) ?? Address;
     }

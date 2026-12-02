@@ -33,22 +33,6 @@ namespace UnlockServer
             return ReadIniData(section, key, noText, IniFileName);
         }
 
-        public static float ReadIniFloat(string section, string key, float noText)
-        {
-            var t = ReadIniData(section, key, noText.ToString(), IniFileName);
-            float o = 0;
-            if (float.TryParse(t, out o))
-            {
-                return o;
-            }
-            return noText;
-        }
-
-        public static bool WriteIniFloat(string section, string key, float value)
-        {
-            return WriteIniData(section, key, value.ToString(), IniFileName);
-        }
-
         public static int ReadIniInt(string section, string key, int noText)
         {
             var t = ReadIniData(section, key, noText.ToString(), IniFileName);

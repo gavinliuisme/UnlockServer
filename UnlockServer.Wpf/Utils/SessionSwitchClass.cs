@@ -25,7 +25,6 @@ namespace UnlockServer
         public bool dounlocking = false;
         public bool IsLocked { get; private set; }
 
-        private readonly DateTime _startedAt = DateTime.Now;
         private const int BootGraceSeconds = 90;
 
         public SessionSwitchClass()
@@ -96,15 +95,18 @@ namespace UnlockServer
             if (dolocking)
             {
                 isLockBySoft = true;
+                LogHelper.WriteLine("软件锁屏");
             }
-            else if ((DateTime.Now - _startedAt).TotalSeconds < BootGraceSeconds)
+            else if (WanClient.IsRecentLogon(BootGraceSeconds))
             {
-                // 开机/刚启动时系统锁屏视为允许自动解锁，避免「不干预人工锁定」挡住第一次解锁
+                // 只放行刚登录时系统自己的锁屏。程序启动多久与 Win+L 无关。
                 isLockBySoft = true;
+                LogHelper.WriteLine("登录后短时间内锁屏，允许自动解锁");
             }
             else
             {
                 isLockBySoft = false;
+                LogHelper.WriteLine("人工锁屏");
             }
             dolocking = false;
             IsLocked = true;

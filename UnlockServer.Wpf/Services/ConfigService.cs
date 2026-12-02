@@ -25,11 +25,6 @@ namespace UnlockServer.Services
 
             try
             {
-                settings.ServerIp = OperateIniFile.ReadSafeString("setting", "ip", "127.0.0.1");
-                
-                int.TryParse(OperateIniFile.ReadSafeString("setting", "pt", "2084"), out int port);
-                settings.ServerPort = port > 0 ? port : 2084;
-
                 settings.Username = OperateIniFile.ReadSafeString("setting", "us", "");
                 settings.Password = OperateIniFile.ReadSafeString("setting", "pd", "");
 
@@ -54,7 +49,9 @@ namespace UnlockServer.Services
                 settings.HysteresisDb = OperateIniFile.ReadIniInt("setting", "hysteresis", 8);
                 settings.PresenceTimeout = OperateIniFile.ReadIniInt("setting", "presencetimeout", 8);
                 settings.RequireAllDevices = OperateIniFile.ReadIniInt("setting", "requireall", 0) == 1;
-                settings.UseLocalUnlock = OperateIniFile.ReadIniInt("setting", "localunlock", 1) == 1;
+                settings.LowBatteryNotify = OperateIniFile.ReadIniInt("setting", "lowbattery", 0) == 1;
+                settings.LowBatteryPercent = LowBatteryAlert.NormalizeThreshold(
+                    OperateIniFile.ReadIniInt("setting", "lowbatterypercent", 20));
 
                 settings.Devices = LoadDevices();
                 if (settings.Devices.Count == 0 && !string.IsNullOrWhiteSpace(settings.DeviceAddress))
@@ -85,8 +82,6 @@ namespace UnlockServer.Services
         {
             try
             {
-                OperateIniFile.WriteSafeString("setting", "ip", settings.ServerIp);
-                OperateIniFile.WriteSafeString("setting", "pt", settings.ServerPort.ToString());
                 OperateIniFile.WriteSafeString("setting", "us", settings.Username);
                 OperateIniFile.WriteSafeString("setting", "pd", settings.Password);
                 OperateIniFile.WriteIniString("setting", "rssi", settings.RssiThreshold.ToString());
@@ -107,7 +102,8 @@ namespace UnlockServer.Services
                 OperateIniFile.WriteIniInt("setting", "hysteresis", settings.HysteresisDb);
                 OperateIniFile.WriteIniInt("setting", "presencetimeout", settings.PresenceTimeout);
                 OperateIniFile.WriteIniInt("setting", "requireall", settings.RequireAllDevices ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "localunlock", settings.UseLocalUnlock ? 1 : 0);
+                OperateIniFile.WriteIniInt("setting", "lowbattery", settings.LowBatteryNotify ? 1 : 0);
+                OperateIniFile.WriteIniInt("setting", "lowbatterypercent", LowBatteryAlert.NormalizeThreshold(settings.LowBatteryPercent));
                 SaveDevices(settings.Devices);
 
                 if (settings.Devices != null && settings.Devices.Count > 0)
@@ -142,30 +138,6 @@ namespace UnlockServer.Services
             }
         }
 
-        /// <summary>
-        /// 保存单个设置
-        /// </summary>
-        public void SaveSetting(string key, string value)
-        {
-            OperateIniFile.WriteSafeString("setting", key, value);
-        }
-
-        /// <summary>
-        /// 保存设备地址
-        /// </summary>
-        public void SaveDeviceAddress(string address)
-        {
-            OperateIniFile.WriteSafeString("setting", "address", address);
-        }
-
-        /// <summary>
-        /// 保存蓝牙类型
-        /// </summary>
-        public void SaveBluetoothType(int type)
-        {
-            OperateIniFile.WriteIniInt("setting", "type", type);
-        }
-
         private static string DevicesPath =>
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "devices.json");
 
@@ -187,6 +159,14 @@ namespace UnlockServer.Services
                 LogHelper.WriteLine($"加载设备列表失败: {ex.Message}");
                 return new List<BoundDevice>();
             }
+        }
+
+        /// <summary>
+        /// 只把设备列表写入 devices.json，不改 unlockserver.ini。
+        /// </summary>
+        public void SaveDeviceList(IEnumerable<BoundDevice> devices)
+        {
+            SaveDevices(devices == null ? null : new List<BoundDevice>(devices));
         }
 
         private static void SaveDevices(List<BoundDevice> devices)

@@ -341,28 +341,6 @@
             </Trigger>
         </Style.Triggers>
     </Style>
-    
-    <!-- 标签样式 -->
-    <Style x:Key="LabelStyle" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource DefaultFont}"/>
-        <Setter Property="FontSize" Value="12"/>
-        <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
-        <Setter Property="Margin" Value="0,0,0,6"/>
-    </Style>
-    
-    <Style x:Key="HeaderStyle" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource DefaultFont}"/>
-        <Setter Property="FontSize" Value="18"/>
-        <Setter Property="FontWeight" Value="SemiBold"/>
-        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
-    </Style>
-    
-    <Style x:Key="TitleStyle" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource DefaultFont}"/>
-        <Setter Property="FontSize" Value="24"/>
-        <Setter Property="FontWeight" Value="Bold"/>
-        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
-    </Style>
 
     <Style x:Key="TabChipStyle" TargetType="Button">
         <Setter Property="Background" Value="Transparent"/>
@@ -388,11 +366,6 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
-    </Style>
-
-    <Style x:Key="TabChipActiveStyle" TargetType="Button" BasedOn="{StaticResource TabChipStyle}">
-        <Setter Property="Background" Value="{StaticResource PrimaryBrush}"/>
-        <Setter Property="Foreground" Value="White"/>
     </Style>
 
     <Style x:Key="SettingFieldStyle" TargetType="Border">

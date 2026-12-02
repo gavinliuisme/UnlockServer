@@ -14,14 +14,17 @@
 #include <new>
 #include <string>
 #include <vector>
+#include <UIAutomation.h>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "uiautomationcore.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "credui.lib")
 #pragma comment(lib, "secur32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "propsys.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -56,7 +59,7 @@ struct ProviderPaths
         if (directory.empty()) return;
 
         directory += L"\\UnlockServer\\";
-        // Every LogonUI reads only its own session's request and feedback.
+        // 每个 LogonUI 只读写自己会话的指令。查找目录不能放在 DllMain 里。
         const auto session = directory + L"unlock." + std::to_wstring(CurrentSessionId()) + L".";
         credential = directory + L"local.cred";
         log = directory + L"provider.log";
@@ -71,10 +74,12 @@ struct ProviderPaths
 
 static const ProviderPaths& Paths()
 {
-    // Shell folder lookup must run outside DllMain's loader lock.
     static const ProviderPaths paths;
     return paths;
 }
+static const DWORD kIdlePollMs = 1000;
+static const ULONGLONG kNotifyRetryMs = 2000;
+static const DWORD kLogMaxBytes = 256 * 1024;
 
 enum FieldId { FID_TILE = 0, FID_TITLE = 1, FID_SUBTITLE = 2, FID_UNLOCK_NOW = 3, FID_CANCEL = 4, FID_COUNT = 5 };
 
@@ -128,11 +133,34 @@ static HBITMAP CreateTileBitmap()
     return bmp;
 }
 
+// LogonUI 会删除返回的位图，缓存的原图只用于复制。
+static HBITMAP CopyTileBitmap()
+{
+    static HBITMAP cached = nullptr;
+    if (!cached)
+        cached = CreateTileBitmap();
+    if (!cached)
+        return nullptr;
+    return (HBITMAP)CopyImage(cached, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+}
+
 static void ProvLog(const char* msg)
 {
-    HANDLE h = CreateFileW(Paths().log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE h = CreateFileW(Paths().log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
+
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart >= kLogMaxBytes)
+    {
+        SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+        SetEndOfFile(h);
+    }
+    else
+    {
+        SetFilePointer(h, 0, nullptr, FILE_END);
+    }
+
     SYSTEMTIME st;
     GetLocalTime(&st);
     char line[512];
@@ -140,8 +168,8 @@ static void ProvLog(const char* msg)
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, msg ? msg : "");
     if (n > 0)
     {
-        DWORD w = 0;
-        WriteFile(h, line, (DWORD)n, &w, nullptr);
+        DWORD written = 0;
+        WriteFile(h, line, (DWORD)n, &written, nullptr);
     }
     CloseHandle(h);
 }
@@ -196,6 +224,58 @@ static bool IsUnlockRequested(unsigned long long* token = nullptr)
     return true;
 }
 
+static unsigned long long ReadRequestToken()
+{
+    unsigned long long token = 0;
+    if (!IsUnlockRequested(&token)) return 0;
+    return token;
+}
+
+struct UnlockNotifyDecision
+{
+    bool swipe;
+    bool notify;
+};
+
+struct UnlockNotifyState
+{
+    unsigned long long swipedToken;
+    unsigned long long notifiedToken;
+    ULONGLONG lastNotifyTick;
+};
+
+// 新令牌上滑并立刻通知；同一令牌不再上滑，请求还在时最多每 2 秒再通知一次。
+static UnlockNotifyDecision DecideUnlockNotify(const UnlockNotifyState& state, ULONGLONG nowTick, unsigned long long token)
+{
+    UnlockNotifyDecision decision = {};
+    if (token == 0) return decision;
+    if (token != state.swipedToken)
+        decision.swipe = true;
+    if (token != state.notifiedToken || nowTick - state.lastNotifyTick >= kNotifyRetryMs)
+        decision.notify = true;
+    return decision;
+}
+
+static void CommitUnlockNotify(UnlockNotifyState* state, ULONGLONG nowTick, unsigned long long token,
+    const UnlockNotifyDecision& decision, bool notified)
+{
+    if (!state) return;
+    if (token == 0)
+    {
+        state->swipedToken = 0;
+        state->notifiedToken = 0;
+        state->lastNotifyTick = 0;
+        return;
+    }
+    if (decision.swipe)
+        state->swipedToken = token;
+    if (notified)
+    {
+        state->notifiedToken = token;
+        state->lastNotifyTick = nowTick;
+    }
+}
+
 static unsigned long long NowDotNetTicks()
 {
     FILETIME ft;
@@ -207,18 +287,298 @@ static unsigned long long NowDotNetTicks()
     return now.QuadPart + epochDiff;
 }
 
+static unsigned long long ReadWarnExpiry()
+{
+    char raw[64] = {};
+    if (!ReadUtf8File(Paths().warning.c_str(), raw, sizeof(raw))) return 0;
+    unsigned long long ticks = 0;
+    if (sscanf_s(raw, "%llu", &ticks) != 1) return 0;
+    return ticks;
+}
+
+static int RemainFromExpiry(unsigned long long ticks)
+{
+    if (ticks == 0) return 0;
+    unsigned long long nowTicks = NowDotNetTicks();
+    if (nowTicks >= ticks) return 0;
+    return (int)((ticks - nowTicks) / 10000000ULL);
+}
+
 static bool GetWarnRemain(int* seconds)
 {
     if (!seconds) return false;
-    *seconds = 0;
-    char raw[64] = {};
-    if (!ReadUtf8File(Paths().warning.c_str(), raw, sizeof(raw))) return false;
-    unsigned long long ticks = 0;
-    if (sscanf_s(raw, "%llu", &ticks) != 1 || ticks == 0) return false;
-    unsigned long long nowTicks = NowDotNetTicks();
-    if (nowTicks >= ticks) return false;
-    *seconds = (int)((ticks - nowTicks) / 10000000ULL);
+    *seconds = RemainFromExpiry(ReadWarnExpiry());
     return *seconds > 0;
+}
+
+static DWORD NextWarnWaitMs(unsigned long long expiry)
+{
+    if (expiry == 0) return kIdlePollMs;
+    unsigned long long nowTicks = NowDotNetTicks();
+    if (nowTicks >= expiry) return kIdlePollMs;
+    unsigned long long intoSecond = (expiry - nowTicks) % 10000000ULL;
+    unsigned long long remain100ns = intoSecond == 0 ? 10000000ULL : intoSecond;
+    DWORD ms = (DWORD)(remain100ns / 10000ULL);
+    if (ms < 50) ms = 50;
+    if (ms > kIdlePollMs) ms = kIdlePollMs;
+    return ms;
+}
+
+struct UnlockFileStamp
+{
+    FILETIME warn;
+    FILETIME req;
+    FILETIME hint;
+};
+
+static FILETIME FileWriteTime(const wchar_t* path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    FILETIME stamp = {};
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info))
+        return stamp;
+    return info.ftLastWriteTime;
+}
+
+static bool FileTimeChanged(const FILETIME& before, const FILETIME& after)
+{
+    return before.dwLowDateTime != after.dwLowDateTime || before.dwHighDateTime != after.dwHighDateTime;
+}
+
+static UnlockFileStamp CurrentUnlockStamps()
+{
+    UnlockFileStamp stamp;
+    stamp.warn = FileWriteTime(Paths().warning.c_str());
+    stamp.req = FileWriteTime(Paths().request.c_str());
+    stamp.hint = FileWriteTime(Paths().hint.c_str());
+    return stamp;
+}
+
+struct SignInOptionsMatch
+{
+    bool found;
+    bool showList;
+    bool hideList;
+};
+
+static bool ContainsAsciiIgnoreCase(const wchar_t* text, const wchar_t* asciiLower)
+{
+    if (!text || !asciiLower || !asciiLower[0]) return false;
+    for (const wchar_t* p = text; *p; ++p)
+    {
+        const wchar_t* needle = asciiLower;
+        const wchar_t* cursor = p;
+        while (*needle && *cursor)
+        {
+            wchar_t c = *cursor;
+            if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+            if (c != *needle) break;
+            ++needle;
+            ++cursor;
+        }
+        if (!*needle) return true;
+    }
+    return false;
+}
+
+// Windows 11 把密码和蓝牙解锁图标收在「登录选项」链接后面。帮助文本能区分列表是收起还是已经展开。
+static SignInOptionsMatch MatchSignInOptions(const wchar_t* automationId, const wchar_t* name, const wchar_t* help)
+{
+    SignInOptionsMatch match = {};
+    const wchar_t* fields[] = { automationId, name, help };
+    for (const wchar_t* text : fields)
+    {
+        if (!text || !text[0]) continue;
+        if (wcscmp(text, L"SignInOptionsLink") == 0 || wcsstr(text, L"登录选项") != nullptr)
+            match.found = true;
+        if (wcsstr(text, L"显示可用登录选项") != nullptr)
+            match.showList = true;
+        if (wcsstr(text, L"隐藏可用登录选项") != nullptr)
+            match.hideList = true;
+        if (ContainsAsciiIgnoreCase(text, L"sign-in options") || ContainsAsciiIgnoreCase(text, L"sign in options"))
+            match.found = true;
+        if (ContainsAsciiIgnoreCase(text, L"show the available sign-in"))
+            match.showList = true;
+        if (ContainsAsciiIgnoreCase(text, L"hide the available sign-in"))
+            match.hideList = true;
+    }
+    if (match.showList || match.hideList)
+        match.found = true;
+    return match;
+}
+
+static void ReadUiaText(IUIAutomationElement* element, PROPERTYID id, wchar_t* buf, int cch)
+{
+    buf[0] = 0;
+    VARIANT value;
+    VariantInit(&value);
+    if (SUCCEEDED(element->GetCurrentPropertyValue(id, &value)) && value.vt == VT_BSTR && value.bstrVal)
+        StringCchCopyW(buf, cch, value.bstrVal);
+    VariantClear(&value);
+}
+
+static bool TryExpandOrToggle(IUIAutomationElement* element, bool allowInvoke)
+{
+    IUnknown* unknown = nullptr;
+    if (SUCCEEDED(element->GetCurrentPattern(UIA_ExpandCollapsePatternId, &unknown)) && unknown)
+    {
+        IUIAutomationExpandCollapsePattern* pattern = nullptr;
+        unknown->QueryInterface(IID_IUIAutomationExpandCollapsePattern, (void**)&pattern);
+        unknown->Release();
+        if (!pattern) return false;
+        ExpandCollapseState state = ExpandCollapseState_LeafNode;
+        pattern->get_CurrentExpandCollapseState(&state);
+        HRESULT hr = S_OK;
+        if (state == ExpandCollapseState_Collapsed)
+            hr = pattern->Expand();
+        pattern->Release();
+        return state != ExpandCollapseState_LeafNode && SUCCEEDED(hr);
+    }
+
+    if (SUCCEEDED(element->GetCurrentPattern(UIA_TogglePatternId, &unknown)) && unknown)
+    {
+        IUIAutomationTogglePattern* pattern = nullptr;
+        unknown->QueryInterface(IID_IUIAutomationTogglePattern, (void**)&pattern);
+        unknown->Release();
+        if (!pattern) return false;
+        ToggleState state = ToggleState_Indeterminate;
+        pattern->get_CurrentToggleState(&state);
+        HRESULT hr = S_OK;
+        if (state == ToggleState_Off)
+            hr = pattern->Toggle();
+        pattern->Release();
+        return state != ToggleState_Indeterminate && SUCCEEDED(hr);
+    }
+
+    if (!allowInvoke || FAILED(element->GetCurrentPattern(UIA_InvokePatternId, &unknown)) || !unknown)
+        return false;
+    IUIAutomationInvokePattern* pattern = nullptr;
+    unknown->QueryInterface(IID_IUIAutomationInvokePattern, (void**)&pattern);
+    unknown->Release();
+    if (!pattern) return false;
+    HRESULT hr = pattern->Invoke();
+    pattern->Release();
+    return SUCCEEDED(hr);
+}
+
+static bool ExpandSignInElement(IUIAutomation* automation, IUIAutomationElement* start, const SignInOptionsMatch& match)
+{
+    if (match.hideList) return true;
+
+    IUIAutomationElement* current = start;
+    current->AddRef();
+    IUIAutomationTreeWalker* walker = nullptr;
+    automation->get_ControlViewWalker(&walker);
+    bool done = false;
+    for (int depth = 0; current && depth < 5 && !done; ++depth)
+    {
+        done = TryExpandOrToggle(current, match.showList && depth == 0);
+        if (done) break;
+        IUIAutomationElement* parent = nullptr;
+        if (!walker || FAILED(walker->GetParentElement(current, &parent)))
+            break;
+        current->Release();
+        current = parent;
+    }
+    if (current) current->Release();
+    if (walker) walker->Release();
+    return done;
+}
+
+static bool ExpandSignInOptionsUnder(IUIAutomation* automation, IUIAutomationElement* root)
+{
+    IUIAutomationCondition* condition = nullptr;
+    if (FAILED(automation->CreateTrueCondition(&condition)) || !condition)
+        return false;
+    IUIAutomationElementArray* elements = nullptr;
+    HRESULT hr = root->FindAll(TreeScope_Subtree, condition, &elements);
+    condition->Release();
+    if (FAILED(hr) || !elements)
+        return false;
+
+    int count = 0;
+    elements->get_Length(&count);
+    if (count > 400) count = 400;
+    bool done = false;
+    for (int i = 0; i < count && !done; ++i)
+    {
+        IUIAutomationElement* element = nullptr;
+        if (FAILED(elements->GetElement(i, &element)) || !element)
+            continue;
+        wchar_t automationId[128] = {};
+        wchar_t name[256] = {};
+        wchar_t help[256] = {};
+        ReadUiaText(element, UIA_AutomationIdPropertyId, automationId, 128);
+        ReadUiaText(element, UIA_NamePropertyId, name, 256);
+        ReadUiaText(element, UIA_HelpTextPropertyId, help, 256);
+        if (!help[0])
+            ReadUiaText(element, UIA_FullDescriptionPropertyId, help, 256);
+        SignInOptionsMatch match = MatchSignInOptions(automationId, name, help);
+        if (match.found)
+            done = ExpandSignInElement(automation, element, match);
+        element->Release();
+    }
+    elements->Release();
+    return done;
+}
+
+struct ProcessWindows
+{
+    HWND items[8];
+    int count;
+};
+
+static BOOL CALLBACK EnumProcessWindows(HWND hwnd, LPARAM lp)
+{
+    auto* data = (ProcessWindows*)lp;
+    if (data->count >= 8 || !IsWindowVisible(hwnd)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId())
+        data->items[data->count++] = hwnd;
+    return TRUE;
+}
+
+static void AttachInputDesktop();
+
+static bool ExpandSignInOptions()
+{
+    HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool uninit = init == S_OK;
+
+    IUIAutomation* automation = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+        IID_IUIAutomation, (void**)&automation);
+    if (FAILED(hr) || !automation)
+    {
+        if (uninit) CoUninitialize();
+        return false;
+    }
+
+    AttachInputDesktop();
+    ProcessWindows windows = {};
+    EnumWindows(EnumProcessWindows, (LPARAM)&windows);
+    bool done = false;
+    for (int i = 0; i < windows.count && !done; ++i)
+    {
+        IUIAutomationElement* root = nullptr;
+        if (FAILED(automation->ElementFromHandle(windows.items[i], &root)) || !root)
+            continue;
+        done = ExpandSignInOptionsUnder(automation, root);
+        root->Release();
+    }
+    if (!done)
+    {
+        IUIAutomationElement* root = nullptr;
+        if (SUCCEEDED(automation->GetRootElement(&root)) && root)
+        {
+            done = ExpandSignInOptionsUnder(automation, root);
+            root->Release();
+        }
+    }
+    automation->Release();
+    if (uninit) CoUninitialize();
+    return done;
 }
 
 static void AttachInputDesktop()
@@ -455,7 +815,7 @@ static bool DpapiUnprotectFile(const wchar_t* path, wchar_t* domain, wchar_t* us
     {
         *p1 = 0;
         *p2 = 0;
-        // Keep reading credentials saved with the legacy SID suffix.
+        // 旧凭据末尾可能还有过期的 SID，读账号时丢掉它。
         wchar_t* p3 = wcschr(p2 + 1, L'\n');
         if (p3) *p3 = 0;
         valid = p1[1] && p2[1] &&
@@ -499,8 +859,7 @@ static std::wstring FindAccountSid(ICredentialProviderUserArray* users, DWORD co
             return listedSids.back();
     }
 
-    // A qualified login name can be an alias for the name in the user array.
-    // Only use its resolved SID if that SID is offered by this LogonUI.
+    // 登录名可能是用户列表里那个名字的别名，只接受本屏列出来的 SID。
     BYTE accountSid[SECURITY_MAX_SID_SIZE] = {};
     DWORD sidSize = sizeof(accountSid);
     wchar_t domain[256] = {};
@@ -723,7 +1082,7 @@ public:
         if (!phbmp) return E_INVALIDARG;
         *phbmp = nullptr;
         if (fid != FID_TILE) return E_NOTIMPL;
-        *phbmp = CreateTileBitmap();
+        *phbmp = CopyTileBitmap();
         return *phbmp ? S_OK : E_OUTOFMEMORY;
     }
     IFACEMETHODIMP GetCheckboxValue(DWORD, BOOL*, LPWSTR*) { return E_NOTIMPL; }
@@ -1040,14 +1399,49 @@ private:
         HANDLE pulse = CreatePulseEvent();
         HANDLE waits[2] = { self->_stop, pulse };
         ULONGLONG waitingSince = 0;
+        unsigned long long warnExpiry = 0;
+        unsigned long long reqToken = 0;
+        int seenHint = 0;
+        UnlockFileStamp stamps = {};
+        bool stampsReady = false;
+        UnlockNotifyState notifyState = {};
+        bool signInReady = false;
+        int signInTries = 0;
         while (true)
         {
-            DWORD w = WaitForMultipleObjects(pulse ? 2 : 1, waits, FALSE, 400);
+            // 登录界面刚出来时图标在「登录选项」后面，展开一次后密码和蓝牙解锁图标直接可见。
+            if (!signInReady && signInTries < 8)
+            {
+                signInTries++;
+                signInReady = ExpandSignInOptions();
+                if (signInReady)
+                    ProvLog("sign-in options visible");
+                else if (signInTries == 8)
+                    ProvLog("sign-in options not found");
+            }
+
+            // 倒计时对齐到下一秒；空闲 1 秒兜底。事件是全局自动复位，另一个 LogonUI 可能收不到 Pulse。
+            int cachedRemain = RemainFromExpiry(warnExpiry);
+            DWORD timeout = cachedRemain > 0 ? NextWarnWaitMs(warnExpiry) : kIdlePollMs;
+            DWORD w = WaitForMultipleObjects(pulse ? 2 : 1, waits, FALSE, timeout);
             if (w == WAIT_OBJECT_0) break;
 
-            int remain = 0;
-            bool warn = GetWarnRemain(&remain);
-            bool unlockReq = IsUnlockRequested();
+            bool pulsed = pulse && w == WAIT_OBJECT_0 + 1;
+            UnlockFileStamp nowStamps = CurrentUnlockStamps();
+            bool readWarn = pulsed || !stampsReady || FileTimeChanged(stamps.warn, nowStamps.warn);
+            bool readReq = pulsed || !stampsReady || FileTimeChanged(stamps.req, nowStamps.req);
+            bool readHint = pulsed || !stampsReady || FileTimeChanged(stamps.hint, nowStamps.hint);
+            stamps = nowStamps;
+            stampsReady = true;
+
+            if (readWarn)
+                warnExpiry = ReadWarnExpiry();
+            int remain = RemainFromExpiry(warnExpiry);
+            bool warn = remain > 0;
+            if (readReq)
+                reqToken = ReadRequestToken();
+            if (readHint)
+                seenHint = HintCode();
 
             if (warn && !self->_warnActive)
             {
@@ -1072,7 +1466,7 @@ private:
                     self->_cred->RefreshWarnUi();
             }
 
-            int hintCode = HintCode();
+            int hintCode = seenHint;
             if (hintCode == 3)
             {
                 if (!waitingSince) waitingSince = GetTickCount64();
@@ -1080,6 +1474,7 @@ private:
                 {
                     WriteTextFile(Paths().hint.c_str(), "timeout");
                     hintCode = 4;
+                    seenHint = 4;
                 }
             }
             else waitingSince = 0;
@@ -1091,12 +1486,19 @@ private:
 
             self->_lastRemain = remain;
 
-            if (unlockReq && self->_events)
-            {
+            ULONGLONG nowTick = GetTickCount64();
+            UnlockNotifyDecision decision = DecideUnlockNotify(notifyState, nowTick, reqToken);
+            if (decision.swipe)
                 DismissLockWallpaper();
-                ProvLog("CredentialsChanged");
+            bool notified = false;
+            if (decision.notify && self->_events)
+            {
+                if (reqToken != notifyState.notifiedToken)
+                    ProvLog("CredentialsChanged");
                 self->_events->CredentialsChanged(self->_upAdvise);
+                notified = true;
             }
+            CommitUnlockNotify(&notifyState, nowTick, reqToken, decision, notified);
         }
         if (pulse) CloseHandle(pulse);
         return 0;

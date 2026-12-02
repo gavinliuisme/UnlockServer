@@ -11,7 +11,7 @@ using Microsoft.Win32;
 namespace UnlockServer
 {
     /// <summary>
-    /// 本机解锁：把 Windows 账号交给已注册的凭据提供程序，锁屏界面自动提交。
+    /// 把 Windows 账号交给已注册的凭据提供程序，锁屏界面自动登录。
     /// </summary>
     public static class LocalUnlock
     {
@@ -78,10 +78,10 @@ namespace UnlockServer
         public static string StatusText()
         {
             if (CanUnlock())
-                return "本机解锁已启用";
+                return "已启用，靠近设备可自动登录";
             if (IsProviderRegistered() && !HasSavedCredential())
-                return "组件已安装，请填写 Windows 密码";
-            return "尚未安装本机解锁组件";
+                return "已安装，请填写 Windows 密码";
+            return "尚未启用";
         }
 
         public static void ResolveIdentity(string usernameOverride, out string domain, out string username, out string sid)
@@ -135,12 +135,12 @@ namespace UnlockServer
                 var bytes = Encoding.UTF8.GetBytes(payload);
                 var protectedBytes = ProtectedData.Protect(bytes, null, DataProtectionScope.LocalMachine);
                 File.WriteAllBytes(CredPath, protectedBytes);
-                LogHelper.WriteLine($"已保存本机解锁凭据: {domain}\\{user}");
+                LogHelper.WriteLine($"已保存登录凭据: {domain}\\{user}");
                 return true;
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"保存本机解锁凭据失败: {ex.Message}");
+                LogHelper.WriteLine($"保存登录凭据失败: {ex.Message}");
                 return false;
             }
         }
@@ -243,7 +243,7 @@ namespace UnlockServer
                 if (targetSessionId.HasValue && sessionId != WanClient.WTSGetActiveConsoleSessionId())
                     return false;
 
-                LogHelper.WriteLine($"请求本机解锁：进程会话 {WanClient.CurrentSessionId}，目标会话 {sessionId}");
+                LogHelper.WriteLine($"请求解锁：进程会话 {WanClient.CurrentSessionId}，目标会话 {sessionId}");
                 var ok = Channel(sessionId).Request(Pulse);
                 LogHelper.WriteLine(ok ? $"会话 {sessionId} 已确认解锁" :
                     $"会话 {sessionId} 未确认解锁：认证失败或等待超时；请确认主程序与锁屏组件均已更新并重新加载");
@@ -278,7 +278,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"提权安装本机解锁失败: {ex.Message}");
+                LogHelper.WriteLine($"提权安装失败: {ex.Message}");
                 return false;
             }
         }
@@ -301,7 +301,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"检查本机解锁组件失败: {ex.Message}");
+                LogHelper.WriteLine($"检查登录组件失败: {ex.Message}");
             }
         }
 
@@ -327,7 +327,7 @@ namespace UnlockServer
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"提权卸载本机解锁失败: {ex.Message}");
+                LogHelper.WriteLine($"提权卸载失败: {ex.Message}");
                 return false;
             }
         }
@@ -371,12 +371,12 @@ namespace UnlockServer
                 }
                 catch { }
 
-                LogHelper.WriteLine("本机解锁组件已卸载");
+                LogHelper.WriteLine("登录组件已卸载");
                 return 0;
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"卸载本机解锁失败: {ex.Message}");
+                LogHelper.WriteLine($"卸载失败: {ex.Message}");
                 return 1;
             }
         }
@@ -435,12 +435,12 @@ namespace UnlockServer
                 RegisterProvider(dest);
                 RemoveLegacyProviderKey();
                 EnsurePulseEvent();
-                LogHelper.WriteLine("本机解锁组件已注册: " + dest);
+                LogHelper.WriteLine("登录组件已注册: " + dest);
                 return 0;
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLine($"安装本机解锁失败: {ex.Message}");
+                LogHelper.WriteLine($"安装失败: {ex.Message}");
                 return 1;
             }
         }

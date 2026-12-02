@@ -15,7 +15,8 @@ namespace UnlockServer.Models
             return new BluetoothDeviceModel
             {
                 Name = Name, Address = Address, Rssi = Rssi, Type = Type,
-                IsPaired = IsPaired, IsConnected = IsConnected, LastSeen = LastSeen
+                IsPaired = IsPaired, IsConnected = IsConnected, LastSeen = LastSeen,
+                BatteryPercent = BatteryPercent, ChargeState = ChargeState, BatterySeen = BatterySeen
             };
         }
 
@@ -23,10 +24,11 @@ namespace UnlockServer.Models
         private string _address;
         private short _rssi;
         private string _type;
-        private bool _isSelected;
         private bool _isPaired;
         private bool _isConnected;
         private DateTime _lastSeen;
+        private int? _batteryPercent;
+        private int _chargeState;
 
         /// <summary>
         /// 设备名称
@@ -58,10 +60,7 @@ namespace UnlockServer.Models
             set
             {
                 if (SetProperty(ref _rssi, value))
-                {
                     OnPropertyChanged(nameof(RssiDisplay));
-                    OnPropertyChanged(nameof(SignalLevel));
-                }
             }
         }
 
@@ -72,15 +71,6 @@ namespace UnlockServer.Models
         {
             get => _type;
             set => SetProperty(ref _type, value);
-        }
-
-        /// <summary>
-        /// 是否选中
-        /// </summary>
-        public bool IsSelected
-        {
-            get => _isSelected;
-            set => SetProperty(ref _isSelected, value);
         }
 
         /// <summary>
@@ -107,6 +97,44 @@ namespace UnlockServer.Models
             set => SetProperty(ref _lastSeen, value);
         }
 
+        /// <summary>
+        /// FCC1 电量百分比。没有扫描响应电量时为空。
+        /// </summary>
+        public int? BatteryPercent
+        {
+            get => _batteryPercent;
+            set => SetProperty(ref _batteryPercent, value);
+        }
+
+        /// <summary>
+        /// 连续这么久只收到没有 FCC1 的广播，就清掉上次电量。
+        /// </summary>
+        public const int BatteryMissingSeconds = 5;
+
+        /// <summary>
+        /// 最近一次收到 FCC1 的时间。没有电量时为默认值。
+        /// </summary>
+        public DateTime BatterySeen { get; set; }
+
+        public bool ExpireBattery(DateTime now)
+        {
+            if (!_batteryPercent.HasValue || BatterySeen == DateTime.MinValue) return false;
+            if ((now - BatterySeen).TotalSeconds < BatteryMissingSeconds) return false;
+            BatteryPercent = null;
+            ChargeState = 0;
+            BatterySeen = DateTime.MinValue;
+            return true;
+        }
+
+        /// <summary>
+        /// 充电标志：0 未充电，1 充电中，2 已充满。
+        /// </summary>
+        public int ChargeState
+        {
+            get => _chargeState;
+            set => SetProperty(ref _chargeState, value);
+        }
+
         public bool HasRecentSignal(DateTime now, int timeoutSeconds)
         {
             return LastSeen != DateTime.MinValue && LastSeen <= now &&
@@ -114,24 +142,9 @@ namespace UnlockServer.Models
         }
 
         /// <summary>
-        /// RSSI 显示文本
+        /// RSSI 显示文本。无效或过期信号不显示成很强的 dBm。
         /// </summary>
         public string RssiDisplay => Rssi > -100 ? $"{Rssi} dBm" : "—";
-
-        /// <summary>
-        /// 信号等级（0-4）
-        /// </summary>
-        public int SignalLevel
-        {
-            get
-            {
-                if (Rssi >= -50) return 4;
-                if (Rssi >= -60) return 3;
-                if (Rssi >= -70) return 2;
-                if (Rssi >= -80) return 1;
-                return 0;
-            }
-        }
 
         /// <summary>
         /// 显示名称（优先设备名，无则显示地址）

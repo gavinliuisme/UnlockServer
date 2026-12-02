@@ -28,7 +28,7 @@ class Program
         BluetoothService.Shared.Stall = false;
         BluetoothService.Shared.Users = 0;
         BluetoothService.Shared.BluetoothType = 2;
-        WanClient.Locks = WanClient.Unlocks = 0;
+        WanClient.Locks = 0;
         ToastService.Last = null;
         LocalUnlock.ClickUnlock = LocalUnlock.Available = false;
         LocalUnlock.UnlockResult = true;
@@ -128,7 +128,7 @@ class Program
             BluetoothService.Shared.Devices[0].LastSeen = DateTime.Now.AddMinutes(-1);
             Set(manager, "_deviceEnteredTime", (DateTime?)DateTime.Now.AddMinutes(-1));
             BluetoothService.Shared.Stall = true; LocalUnlock.ClickUnlock = true; Tick(manager);
-            Assert(WanClient.Unlocks == 0, "stale RSSI authorized click unlock");
+            Assert(LocalUnlock.Requests == 0, "stale RSSI authorized click unlock");
         });
         Test("rapid stop/start cannot resurrect delayed monitor", () =>
         {
@@ -160,13 +160,14 @@ class Program
             Nearby();
             var device = BluetoothService.Shared.Devices[0];
             device.LastSeen = DateTime.Now.AddSeconds(-12);
-            using var vm = new DeviceListViewModel(2, presenceTimeout: 20);
+            var vm = new DeviceListViewModel(2, presenceTimeout: 20);
             Call(vm, "RefreshDeviceList");
             Assert(vm.Devices.Single().RssiDisplay == "-50 dBm", "configured timeout ignored");
             device.LastSeen = DateTime.Now.AddSeconds(-25);
             Call(vm, "RefreshDeviceList");
             Assert(vm.Devices.Single().RssiDisplay == "—" && device.Rssi == -50,
                 "dialog displayed an expired signal or modified the scanner cache");
+            vm.Dispose();
         });
         Test("monitor and console click agree during BLE scan recovery", () =>
         {
@@ -175,7 +176,7 @@ class Program
             bool deviceNearby = false;
             string summary = null;
             manager.UpdategRssi = (text, nearby) => { summary = text; summaryNearby = nearby; };
-            manager.UpdateDevicePresence = (_, _, nearby, _) => deviceNearby = nearby;
+            manager.UpdateDevicePresence = (_, _, nearby, _, _, _) => deviceNearby = nearby;
             Nearby();
             BluetoothService.Shared.Stall = true;
             LocalUnlock.Available = LocalUnlock.ClickUnlock = true;
@@ -189,6 +190,14 @@ class Program
             Assert(!summaryNearby && !deviceNearby && LocalUnlock.Requests == 1 && LocalUnlock.Hint == "away",
                 "scan recovery displayed or authorized an expired observation");
         });
+        Test("unlock test discards a manual click instead of replaying it", () =>
+        {
+            var manager = Manager(); Nearby();
+            Set(manager, "_unlockTestRunning", true);
+            LocalUnlock.Available = LocalUnlock.ClickUnlock = true;
+            Tick(manager);
+            Assert(LocalUnlock.Requests == 0 && !LocalUnlock.ClickUnlock, "test left the manual click pending");
+        });
         Test("RDP remains unlocked but console click targets the local lock screen", () =>
         {
             var manager = Manager(); Nearby();
@@ -197,14 +206,13 @@ class Program
             Tick(manager);
             Assert(LocalUnlock.Requests == 1 && LocalUnlock.RequestedSession == LocalUnlock.ClickSession,
                 "remote unlocked state swallowed console click or wrong target");
-            Assert(WanClient.Unlocks == 0, "console request used session-unaware remote service");
         });
         Test("console click still requires fresh Bluetooth", () =>
         {
             var manager = Manager(); Nearby();
             BluetoothService.Shared.Devices[0].LastSeen = DateTime.Now.AddMinutes(-1);
             LocalUnlock.Available = LocalUnlock.ClickUnlock = true; Tick(manager);
-            Assert(LocalUnlock.Requests == 0 && WanClient.Unlocks == 0 && LocalUnlock.Hint == "away" &&
+            Assert(LocalUnlock.Requests == 0 && LocalUnlock.Hint == "away" &&
                 LocalUnlock.HintSession == LocalUnlock.ClickSession, "stale Bluetooth authorized console unlock");
         });
         Test("console failure is returned to its session without remote fallback", () =>
@@ -212,8 +220,8 @@ class Program
             var manager = Manager(); Nearby();
             LocalUnlock.Available = LocalUnlock.ClickUnlock = true; LocalUnlock.UnlockResult = false;
             Tick(manager);
-            Assert(LocalUnlock.Hint == "fail" && LocalUnlock.HintSession == LocalUnlock.ClickSession && WanClient.Unlocks == 0,
-                "failed console request was hidden or sent to remote service");
+            Assert(LocalUnlock.Hint == "fail" && LocalUnlock.HintSession == LocalUnlock.ClickSession,
+                "failed console request was hidden");
             Tick(manager);
             Assert(LocalUnlock.Hint == "fail", "fresh RSSI erased failure feedback");
         });
@@ -288,6 +296,86 @@ class Program
                     File.WriteAllText(console.PathFor("result"), File.ReadAllText(console.PathFor("req")) + "|fail"), 2),
                     "authentication failure reported success");
             });
+        });
+        Test("fcc1 battery parses scan response and hides when absent", () =>
+        {
+            Assert(Fcc1Battery.TryParse(0x16, new byte[] { 0xC1, 0xFC, 85, 0x01 }, out var percent, out var charge)
+                && percent == 85 && charge == 1, "16-bit FCC1 85 charging");
+            Assert(Fcc1Battery.TryParsePayload(new byte[] { 100, 2 }, out percent, out charge)
+                && percent == 100 && charge == 2, "payload 100 full");
+            var uuid128 = new byte[]
+            {
+                0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80,
+                0x00, 0x10, 0x00, 0x00, 0xC1, 0xFC, 0x00, 0x00, 40, 0
+            };
+            Assert(Fcc1Battery.TryParse(0x21, uuid128, out percent, out charge) && percent == 40 && charge == 0, "128-bit FCC1");
+            Assert(!Fcc1Battery.TryParsePayload(new byte[] { 101 }, out percent, out charge), "percent over 100");
+            Assert(!Fcc1Battery.TryParsePayload(new byte[0], out percent, out charge), "empty payload");
+            Assert(!Fcc1Battery.TryParse(0x16, null, out percent, out charge), "null section");
+
+            var shown = new BoundDevice { BatteryPercent = 85, ChargeState = 1 };
+            Assert(shown.HasBattery && shown.BatteryText == "85% 充电中", "charging text");
+            shown.BatteryPercent = 100;
+            shown.ChargeState = 2;
+            Assert(shown.BatteryText == "100% 已充满", "full text");
+            shown.ChargeState = 0;
+            Assert(shown.BatteryText == "100%", "percent only");
+            shown.BatteryPercent = null;
+            Assert(!shown.HasBattery && shown.BatteryText == "", "missing battery hidden");
+
+            var copied = new BluetoothDeviceModel { BatteryPercent = 42, ChargeState = 1 }.Copy();
+            Assert(copied.BatteryPercent == 42 && copied.ChargeState == 1, "rssi copy drops battery");
+
+            var manager = Manager();
+            int? reported = -1;
+            manager.UpdateDevicePresence = (address, rssi, inRange, status, battery, state) => reported = battery;
+            BluetoothService.Shared.Devices.Add(new BluetoothDeviceModel
+            {
+                Address = Address, Type = "BLE", Rssi = -50, LastSeen = DateTime.Now,
+                BatteryPercent = 85, ChargeState = 1
+            });
+            Tick(manager);
+            Assert(reported == 85, "in-range device must report battery");
+            BluetoothService.Shared.Devices.Clear();
+            Tick(manager);
+            Assert(reported == null, "device out of range must clear battery");
+        });
+        Test("rssi window averages the last second", () =>
+        {
+            var now = DateTime.Now;
+            var window = new RssiWindow();
+            Assert(!window.TryGetAverage(now, out _), "empty window has no average");
+            window.Add(-40, now.AddSeconds(-2));
+            window.Add(-50, now);
+            window.Add(-70, now);
+            Assert(window.TryGetAverage(now, out var average) && average == -60, "last second averages -50 and -70");
+            Assert(!window.TryGetAverage(now.AddSeconds(2), out _), "expired samples leave no average");
+        });
+        Test("low battery alerts once until it recovers", () =>
+        {
+            var alert = new LowBatteryAlert();
+            Assert(alert.ShouldNotify("aa", true, 18, 0, 20), "first drop alerts");
+            Assert(!alert.ShouldNotify("aa", true, 17, 0, 20), "still low does not repeat");
+            Assert(!alert.ShouldNotify("aa", true, null, 0, 20), "leaving does not rearm");
+            Assert(!alert.ShouldNotify("aa", true, 15, 0, 20), "return while still low stays quiet");
+            Assert(!alert.ShouldNotify("aa", true, 24, 0, 20), "below rearm line stays quiet");
+            Assert(!alert.ShouldNotify("aa", true, 25, 0, 20), "recovery does not alert");
+            Assert(alert.ShouldNotify("aa", true, 18, 0, 20), "next drop alerts again");
+            Assert(!alert.ShouldNotify("aa", true, 10, 1, 20), "charging is silent");
+            Assert(!alert.ShouldNotify("bb", true, 10, 2, 20), "full is silent");
+            Assert(alert.ShouldNotify("bb", true, 10, 0, 20), "unplugged low battery alerts");
+            Assert(alert.ShouldNotify("cc", true, 10, 0, 20), "another device is independent");
+            Assert(!alert.ShouldNotify("cc", false, 10, 0, 20), "switch off is silent");
+            alert.Reset();
+            Assert(alert.ShouldNotify("aa", true, 18, 0, 20), "enabling the switch alerts if already low");
+            Assert(LowBatteryAlert.NormalizeThreshold(0) == 20 && LowBatteryAlert.NormalizeThreshold(120) == 20, "invalid threshold");
+            var now = DateTime.Now;
+            var shown = new BluetoothDeviceModel { BatteryPercent = 98, ChargeState = 1, BatterySeen = now };
+            Assert(!shown.ExpireBattery(now.AddSeconds(2)) && shown.BatteryPercent == 98, "recent battery stays");
+            Assert(shown.ExpireBattery(shown.BatterySeen.AddSeconds(BluetoothDeviceModel.BatteryMissingSeconds))
+                && shown.BatteryPercent == null, "missing fcc1 clears battery");
+            Assert(!alert.ShouldNotify("aa", true, null, 0, 20), "clearing the display does not rearm");
+            Assert(!alert.ShouldNotify("aa", true, 17, 0, 20), "still quiet after the stale percent is removed");
         });
         Console.WriteLine("All regression scenarios passed (OS/Bluetooth side effects simulated).");
     }

@@ -10,6 +10,7 @@ using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Devices.Enumeration;
 using Windows.Foundation.Metadata;
+using Windows.Storage.Streams;
 using InTheHand.Net.Sockets;
 
 namespace UnlockServer.Services
@@ -18,7 +19,7 @@ namespace UnlockServer.Services
     /// 设备发现：DeviceWatcher + BLE 广播扫描 + 已配对枚举。
     /// 蓝牙类型 0=全部, 1=经典, 2=BLE。
     /// </summary>
-    public class BluetoothService : IBluetoothService, IDisposable
+    public class BluetoothService : IDisposable
     {
         private static readonly string[] RequestedProperties =
         {
@@ -46,6 +47,8 @@ namespace UnlockServer.Services
         private DeviceWatcher _leWatcher;
         private BluetoothLEAdvertisementWatcher _advWatcher;
         private readonly ConcurrentDictionary<string, BluetoothDeviceModel> _devices;
+        private readonly ConcurrentDictionary<string, RssiWindow> _rssiWindows =
+            new ConcurrentDictionary<string, RssiWindow>(StringComparer.OrdinalIgnoreCase);
         // Replace the whole set when bindings change so scans never see a half-updated list.
         private volatile HashSet<string> _pinned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, BluetoothLEDevice> _heldLe =
@@ -97,9 +100,7 @@ namespace UnlockServer.Services
             }
         }
 
-        public event EventHandler<BluetoothDeviceModel> DeviceDiscovered;
-        public event EventHandler<BluetoothDeviceModel> DeviceUpdated;
-        public event EventHandler<string> DeviceLost;
+        public event Action<string, int?, int> BatteryObserved;
 
         public BluetoothService()
         {
@@ -141,20 +142,22 @@ namespace UnlockServer.Services
             var n = BluetoothDiscover.NormalizeAddress(address);
             if (string.IsNullOrEmpty(n)) return;
             lock (_scanLock)
-                PinAddresses(_pinned.Append(n));
+                ReplacePins(_pinned.Append(n));
         }
 
         public void PinAddresses(IEnumerable<string> addresses)
         {
             lock (_scanLock)
-            {
-                _pinned = new HashSet<string>(
-                    (addresses ?? Enumerable.Empty<string>()).Select(BluetoothDiscover.NormalizeAddress)
-                        .Where(n => !string.IsNullOrEmpty(n)),
-                    StringComparer.OrdinalIgnoreCase);
-                ReleaseUnpinnedHolds();
-                AttachPinnedDevices();
-            }
+                ReplacePins(addresses ?? Enumerable.Empty<string>());
+        }
+
+        private void ReplacePins(IEnumerable<string> addresses)
+        {
+            _pinned = new HashSet<string>(
+                addresses.Select(BluetoothDiscover.NormalizeAddress).Where(n => !string.IsNullOrEmpty(n)),
+                StringComparer.OrdinalIgnoreCase);
+            ReleaseUnpinnedHolds();
+            AttachPinnedDevices();
         }
 
         public bool IsAddressConnected(string address)
@@ -360,7 +363,6 @@ namespace UnlockServer.Services
                 return copy;
             });
 
-            DeviceDiscovered?.Invoke(this, device);
             return device;
         }
 
@@ -520,6 +522,12 @@ namespace UnlockServer.Services
 
             var name = args.Advertisement?.LocalName;
             var observedAt = args.Timestamp.LocalDateTime;
+            var rssi = AverageRssi(address, args.RawSignalStrengthInDBm);
+            int? battery = null;
+            var charge = 0;
+            if (TryReadFcc1(args.Advertisement, out var percent, out charge))
+                battery = percent;
+            bool cleared;
             lock (_scanLock)
             {
                 var now = DateTime.Now;
@@ -530,8 +538,13 @@ namespace UnlockServer.Services
                     if ((now - observedAt).TotalSeconds <= ScanSilenceThresholdSeconds)
                         ClearStall();
                 }
-                Upsert(address, name, args.RawSignalStrengthInDBm, "BLE", false, observedAt);
+                Upsert(address, name, rssi, "BLE", false, observedAt);
+                cleared = ApplyBattery(address, battery, charge, observedAt);
             }
+            if (battery.HasValue)
+                BatteryObserved?.Invoke(address, battery.Value, charge);
+            else if (cleared)
+                BatteryObserved?.Invoke(address, null, 0);
         }
 
         private void OnWatcherAdded(DeviceInformation deviceInfo, string type)
@@ -897,14 +910,65 @@ namespace UnlockServer.Services
                 });
 
             if (isNew)
-            {
-                DeviceDiscovered?.Invoke(this, device);
                 LogHelper.WriteLine($"发现设备: {device.DisplayName} [{address}] {rssi}dBm {(isPaired ? "(已配对)" : "")}");
-            }
-            else if (observedAt != DateTime.MinValue && device.LastSeen == observedAt)
+        }
+
+        private bool ApplyBattery(string address, int? batteryPercent, int chargeState, DateTime observedAt)
+        {
+            if (observedAt == DateTime.MinValue) return false;
+            var cleared = false;
+            var now = DateTime.Now;
+            _devices.AddOrUpdate(address,
+                new BluetoothDeviceModel
+                {
+                    Address = address,
+                    Rssi = -100,
+                    LastSeen = observedAt,
+                    BatteryPercent = batteryPercent,
+                    ChargeState = batteryPercent.HasValue ? chargeState : 0,
+                    BatterySeen = batteryPercent.HasValue ? now : DateTime.MinValue
+                },
+                (_, previous) =>
+                {
+                    var existing = previous.Copy();
+                    if (batteryPercent.HasValue)
+                    {
+                        existing.BatteryPercent = batteryPercent;
+                        existing.ChargeState = chargeState;
+                        existing.BatterySeen = now;
+                    }
+                    else if (existing.ExpireBattery(now))
+                        cleared = true;
+                    return existing;
+                });
+            return cleared;
+        }
+
+        private short AverageRssi(string address, short rssi)
+        {
+            var window = _rssiWindows.GetOrAdd(address, _ => new RssiWindow());
+            var now = DateTime.Now;
+            window.Add(rssi, now);
+            return window.TryGetAverage(now, out var average) ? average : rssi;
+        }
+
+        private static bool TryReadFcc1(BluetoothLEAdvertisement advertisement, out int percent, out int charge)
+        {
+            percent = 0;
+            charge = 0;
+            var sections = advertisement?.DataSections;
+            if (sections == null) return false;
+            foreach (var section in sections)
             {
-                DeviceUpdated?.Invoke(this, device);
+                var buffer = section.Data;
+                if (buffer == null || buffer.Length == 0) continue;
+                var bytes = new byte[(int)buffer.Length];
+                using (var reader = DataReader.FromBuffer(buffer))
+                    reader.ReadBytes(bytes);
+                if (Fcc1Battery.TryParse(section.DataType, bytes, out percent, out charge))
+                    return true;
             }
+            return false;
         }
 
         private void LoadPairedDevices(int generation, int type)
@@ -1002,7 +1066,7 @@ namespace UnlockServer.Services
                 // Remove only the snapshot that expired. A packet may have replaced it.
                 if (((ICollection<KeyValuePair<string, BluetoothDeviceModel>>)_devices).Remove(entry))
                 {
-                    DeviceLost?.Invoke(this, entry.Key);
+                    _rssiWindows.TryRemove(entry.Key, out _);
                     LogHelper.WriteLine($"设备超时移除: {entry.Value.DisplayName} [{entry.Key}]");
                 }
             }

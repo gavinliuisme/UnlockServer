@@ -5,15 +5,10 @@ using System.Runtime.InteropServices;
 namespace UnlockServer
 {
     /// <summary>
-    /// 远程解锁客户端
+    /// 本机锁屏和会话状态。
     /// </summary>
     internal class WanClient
     {
-        private static string ip = "127.0.0.1";
-        private static int port = -1;
-        private static string username = "";
-        private static string pd = "";
-
         #region Win32 API
 
         [DllImport("user32.dll")]
@@ -141,105 +136,6 @@ namespace UnlockServer
         #endregion
 
         /// <summary>
-        /// 检查配置是否有效
-        /// </summary>
-        public static bool isConfigVal()
-        {
-            return !string.IsNullOrEmpty(ip) && port > 0 && !string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(pd);
-        }
-
-        /// <summary>
-        /// 仅探测解锁服务端口是否可连，不发送凭据。
-        /// </summary>
-        public static bool TestServer(out string message)
-        {
-            try
-            {
-                reloadConfig();
-                if (string.IsNullOrEmpty(ip) || port <= 0)
-                {
-                    message = "请先填写服务器地址和端口";
-                    return false;
-                }
-
-                using (var client = new System.Net.Sockets.TcpClient())
-                {
-                    var ar = client.BeginConnect(ip, port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(2000))
-                    {
-                        message = $"无法连接 {ip}:{port}，请先启动远程解锁服务";
-                        return false;
-                    }
-                    client.EndConnect(ar);
-                }
-
-                message = $"已连接到 {ip}:{port}";
-                return true;
-            }
-            catch (Exception ex)
-            {
-                message = $"连接失败: {ex.Message}";
-                return false;
-            }
-        }
-
-        /// <summary>
-        /// 重新加载配置
-        /// </summary>
-        public static void reloadConfig()
-        {
-            try
-            {
-                ip = OperateIniFile.ReadSafeString("setting", "ip", ip);
-                port = int.Parse(OperateIniFile.ReadSafeString("setting", "pt", "2084"));
-                username = OperateIniFile.ReadSafeString("setting", "us", "");
-                pd = OperateIniFile.ReadSafeString("setting", "pd", "");
-            }
-            catch (Exception ex)
-            {
-                LogHelper.WriteLine($"重新加载配置失败: {ex.Message}");
-            }
-        }
-
-        /// <summary>
-        /// 解锁电脑
-        /// </summary>
-        public static bool UnlockPc()
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(ip) || port == -1 ||
-                    string.IsNullOrEmpty(username) || string.IsNullOrEmpty(pd))
-                {
-                    return false;
-                }
-                return UnlockPc(ip, port, username, pd);
-            }
-            catch (Exception ex)
-            {
-                LogHelper.WriteLine($"解锁电脑失败: {ex.Message}");
-                return false;
-            }
-        }
-
-        /// <summary>
-        /// 解锁电脑（带参数）
-        /// </summary>
-        public static bool UnlockPc(string ip, int port, string username, string pwd)
-        {
-            try
-            {
-                var data = "{\"oriMac\":\"\",\"username\":\"" + username + "\",\"passwd\":\"" + pwd + "\"}";
-                return SslTcpClient.RunClient(ip, port, data);
-            }
-            catch (Exception ex)
-            {
-                LogHelper.WriteLine($"解锁电脑失败: {ex.Message}");
-                return false;
-            }
-        }
-
-        /// <summary>
         /// 锁定电脑
         /// </summary>
         public static void LockPc()
@@ -256,6 +152,38 @@ namespace UnlockServer
         public static uint CurrentSessionId => (uint)Process.GetCurrentProcess().SessionId;
 
         public static bool IsSessionLocked() => QuerySessionLocked(CurrentSessionId) ?? false;
+
+        /// <summary>
+        /// 本次登录是否还在启动宽限内。查不到登录时间时返回 false，避免把 Win+L 当成系统锁屏。
+        /// </summary>
+        public static bool IsRecentLogon(int seconds)
+        {
+            var age = QueryLogonAgeSeconds();
+            return age.HasValue && age.Value >= 0 && age.Value < seconds;
+        }
+
+        private static double? QueryLogonAgeSeconds()
+        {
+            IntPtr buffer = IntPtr.Zero;
+            uint bytes = 0;
+            try
+            {
+                if (!WTSQuerySessionInformationW(IntPtr.Zero, CurrentSessionId, WTS_INFO_CLASS.WTSLogonTime,
+                    ref buffer, ref bytes) || buffer == IntPtr.Zero || bytes < sizeof(long))
+                    return null;
+                var fileTime = Marshal.ReadInt64(buffer);
+                if (fileTime <= 0) return null;
+                return (DateTime.UtcNow - DateTime.FromFileTimeUtc(fileTime)).TotalSeconds;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (buffer != IntPtr.Zero) WTSFreeMemory(buffer);
+            }
+        }
 
         internal static bool? QuerySessionLocked(uint sessionId)
         {

@@ -17,11 +17,6 @@ namespace UnlockServer.ViewModels
             _canExecute = canExecute;
         }
 
-        public RelayCommand(Action execute, Func<bool> canExecute = null)
-            : this(_ => execute(), canExecute == null ? null : new Predicate<object>(_ => canExecute()))
-        {
-        }
-
         public event EventHandler CanExecuteChanged
         {
             add { CommandManager.RequerySuggested += value; }

@@ -142,12 +142,6 @@ namespace UnlockServer.ViewModels
             }
         }
 
-        public string SelectedAddress
-        {
-            get => _selectedAddress;
-            set => SetProperty(ref _selectedAddress, value);
-        }
-
         #endregion
 
         #region 命令

@@ -5,18 +5,9 @@
     <Color x:Key="PrimaryLightColor">#7AADFF</Color>
     <Color x:Key="PrimaryDarkColor">#2F6FE0</Color>
 
-    <Color x:Key="AccentColor">#22C7B8</Color>
-    <Color x:Key="AccentLightColor">#5EE0D2</Color>
-
     <Color x:Key="SuccessColor">#34D399</Color>
     <Color x:Key="WarningColor">#F5B942</Color>
     <Color x:Key="ErrorColor">#F87171</Color>
-    <Color x:Key="InfoColor">#60A5FA</Color>
-
-    <Color x:Key="SignalExcellentColor">#34D399</Color>
-    <Color x:Key="SignalGoodColor">#A3E635</Color>
-    <Color x:Key="SignalFairColor">#F5B942</Color>
-    <Color x:Key="SignalWeakColor">#F87171</Color>
 
     <Color x:Key="BackgroundColor">#12121A</Color>
     <Color x:Key="SurfaceColor">#1A1A26</Color>
@@ -31,18 +22,9 @@
     <SolidColorBrush x:Key="PrimaryLightBrush" Color="{StaticResource PrimaryLightColor}"/>
     <SolidColorBrush x:Key="PrimaryDarkBrush" Color="{StaticResource PrimaryDarkColor}"/>
 
-    <SolidColorBrush x:Key="AccentBrush" Color="{StaticResource AccentColor}"/>
-    <SolidColorBrush x:Key="AccentLightBrush" Color="{StaticResource AccentLightColor}"/>
-
     <SolidColorBrush x:Key="SuccessBrush" Color="{StaticResource SuccessColor}"/>
     <SolidColorBrush x:Key="WarningBrush" Color="{StaticResource WarningColor}"/>
     <SolidColorBrush x:Key="ErrorBrush" Color="{StaticResource ErrorColor}"/>
-    <SolidColorBrush x:Key="InfoBrush" Color="{StaticResource InfoColor}"/>
-
-    <SolidColorBrush x:Key="SignalExcellentBrush" Color="{StaticResource SignalExcellentColor}"/>
-    <SolidColorBrush x:Key="SignalGoodBrush" Color="{StaticResource SignalGoodColor}"/>
-    <SolidColorBrush x:Key="SignalFairBrush" Color="{StaticResource SignalFairColor}"/>
-    <SolidColorBrush x:Key="SignalWeakBrush" Color="{StaticResource SignalWeakColor}"/>
 
     <SolidColorBrush x:Key="BackgroundBrush" Color="{StaticResource BackgroundColor}"/>
     <SolidColorBrush x:Key="SurfaceBrush" Color="{StaticResource SurfaceColor}"/>
@@ -56,11 +38,6 @@
     <LinearGradientBrush x:Key="PrimaryGradientBrush" StartPoint="0,0" EndPoint="1,1">
         <GradientStop Color="#4C8DFF" Offset="0"/>
         <GradientStop Color="#22C7B8" Offset="1"/>
-    </LinearGradientBrush>
-
-    <LinearGradientBrush x:Key="AccentGradientBrush" StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="{StaticResource AccentColor}" Offset="0"/>
-        <GradientStop Color="{StaticResource AccentLightColor}" Offset="1"/>
     </LinearGradientBrush>
 
     <LinearGradientBrush x:Key="CardGradientBrush" StartPoint="0,0" EndPoint="0,1">

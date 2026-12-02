@@ -20,7 +20,6 @@ namespace UnlockServer.Views
         public enum DialogButtons
         {
             Ok,
-            OkCancel,
             YesNo
         }
 
@@ -43,14 +42,6 @@ namespace UnlockServer.Views
             dialog.SetContent(message, title, type, buttons);
             dialog.ShowDialog();
             return dialog.Result;
-        }
-
-        /// <summary>
-        /// 显示信息提示
-        /// </summary>
-        public static void ShowInfo(string message, string title = "提示", Window owner = null)
-        {
-            Show(message, title, DialogType.Info, DialogButtons.Ok, owner);
         }
 
         /// <summary>
@@ -120,11 +111,6 @@ namespace UnlockServer.Views
             {
                 case DialogButtons.Ok:
                     CancelButton.Visibility = Visibility.Collapsed;
-                    OkButton.Content = "确定";
-                    break;
-                case DialogButtons.OkCancel:
-                    CancelButton.Visibility = Visibility.Visible;
-                    CancelButton.Content = "取消";
                     OkButton.Content = "确定";
                     break;
                 case DialogButtons.YesNo:

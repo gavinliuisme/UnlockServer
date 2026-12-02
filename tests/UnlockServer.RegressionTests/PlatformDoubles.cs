@@ -62,11 +62,9 @@ namespace UnlockServer
     }
     public static class WanClient
     {
-        public static int Locks, Unlocks, LockThread;
+        public static int Locks, LockThread;
         public static bool IsSessionLocked() => false;
         public static void LockPc() { Locks++; LockThread = Environment.CurrentManagedThreadId; }
-        public static bool UnlockPc() { Unlocks++; return true; }
-        public static bool isConfigVal() => true;
     }
     public static class LocalUnlock
     {

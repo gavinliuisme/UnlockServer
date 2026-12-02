@@ -27,16 +27,16 @@ namespace UnlockServer
         public int hysteresisDb = 8;
         public int presenceTimeout = 8;
         public bool requireAllDevices;
-        public bool useLocalUnlock = true;
         public int actionWarnSeconds = 10;
         public bool lockOnlyWhenIdle = true;
         public int idleLockSeconds = 30;
 
         public Action<string, bool> UpdategRssi;
-        public Action<string, short, bool, string> UpdateDevicePresence;
+        public Action<string, short, bool, string, int?, int> UpdateDevicePresence;
 
         private readonly List<BoundDevice> _bound = new List<BoundDevice>();
         private readonly Dictionary<string, bool> _inRangeByAddress = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, bool> _freshByAddress = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         private CancellationTokenSource _monitorCancellation;
         private bool _ownsScan;
 
@@ -117,15 +117,6 @@ namespace UnlockServer
                 }
                 LogHelper.WriteLine($"绑定设备 {_bound.Count} 台，扫描模式 {bletype}");
             }
-        }
-
-        public void setunlockaddress(string address)
-        {
-            if (string.IsNullOrWhiteSpace(address)) return;
-            SetBoundDevices(new[]
-            {
-                new BoundDevice { Address = address, Enabled = true, BluetoothType = bletype == 1 ? 1 : 2 }
-            });
         }
 
         public void Start()
@@ -220,7 +211,7 @@ namespace UnlockServer
         }
 
         public void ApplyRuntimeSettings(int threshold, int hysteresis, int timeout, int lockSec, int unlockSec,
-            int warnSec, bool autoLock, bool autoUnlock, bool manualLock, bool manualUnlock, bool requireAll, bool localUnlock,
+            int warnSec, bool autoLock, bool autoUnlock, bool manualLock, bool manualUnlock, bool requireAll,
             bool onlyIdle, int idleSec, bool relockWhenSeen)
         {
             lock (lockLock)
@@ -238,7 +229,6 @@ namespace UnlockServer
                 manualunlock = manualUnlock;
                 lockWhenSeen = relockWhenSeen;
                 requireAllDevices = requireAll;
-                useLocalUnlock = localUnlock;
                 lockOnlyWhenIdle = onlyIdle;
                 idleLockSeconds = idleSec < 1 ? 1 : idleSec;
             }
@@ -257,7 +247,7 @@ namespace UnlockServer
         private void OnRssiUpdatedHandler(string address, short rssi, bool isRealRssi)
         {
             var text = isRealRssi && rssi > -100 ? $"{rssi} dBm" : (rssi > -100 ? "在范围内" : "不在范围");
-            UpdateDevicePresence?.Invoke(address, rssi, rssi > -100, text);
+            UpdateDevicePresence?.Invoke(address, rssi, rssi > -100, text, null, 0);
         }
 
         private void OnDeviceStatusChangedHandler(string address, bool isInRange)
@@ -320,6 +310,7 @@ namespace UnlockServer
                     }
                     else
                     {
+                        // 扫描恢复期间可以暂缓锁屏，但不能把过期信号显示成还在旁边。
                         inRange = !islocked && !scanHealthy &&
                             _inRangeByAddress.TryGetValue(bound.Address, out var previous) && previous;
                         status = !scanHealthy || found?.LastSeen == DateTime.MinValue
@@ -328,6 +319,7 @@ namespace UnlockServer
                     }
 
                     _inRangeByAddress[bound.Address] = inRange;
+                    _freshByAddress[bound.Address] = freshHere;
                     if (inRange) inRangeCount++;
                     if (freshHere)
                     {
@@ -335,7 +327,14 @@ namespace UnlockServer
                         if (rssi > bestRssi) bestRssi = rssi;
                     }
 
-                    UpdateDevicePresence?.Invoke(bound.Address, rssi, freshHere, status);
+                    int? battery = null;
+                    var charge = 0;
+                    if (freshHere && found != null && found.BatteryPercent.HasValue)
+                    {
+                        battery = found.BatteryPercent;
+                        charge = found.ChargeState;
+                    }
+                    UpdateDevicePresence?.Invoke(bound.Address, rssi, freshHere, status, battery, charge);
                 }
 
                 bool isInRange = requireAllDevices ? inRangeCount == enabled.Count : inRangeCount > 0;
@@ -355,11 +354,16 @@ namespace UnlockServer
                 }
 
                 if (_unlockTestRunning)
+                {
+                    DropUnlockClickDuringTest();
                     return;
+                }
+
+                bool clickHere = freshInRange;
 
                 if (LocalUnlock.ConsumeUnlockNow(out var targetSession))
                 {
-                    HandleClickUnlock(targetSession, freshInRange);
+                    HandleClickUnlock(targetSession, clickHere);
                     return;
                 }
 
@@ -493,17 +497,38 @@ namespace UnlockServer
             }
         }
 
-        private static string BuildPresenceSummary(List<BoundDevice> enabled, int inRangeCount, short bestRssi,
-            bool isInRange, bool scanHealthy)
+        public void RefreshPresenceText()
+        {
+            if (UpdategRssi == null) return;
+            lock (lockLock)
+            {
+                var enabled = _bound.Where(d => d.Enabled).ToList();
+                int freshCount = 0;
+                short bestRssi = -100;
+                foreach (var device in enabled)
+                {
+                    if (!_freshByAddress.TryGetValue(device.Address, out var here) || !here) continue;
+                    freshCount++;
+                    if (device.Rssi > bestRssi) bestRssi = device.Rssi;
+                }
+                bool freshInRange = requireAllDevices ? enabled.Count > 0 && freshCount == enabled.Count : freshCount > 0;
+                bool scanHealthy = _bluetooth == null || !_bluetooth.LooksLikeScanStall();
+                UpdategRssi(BuildPresenceSummary(enabled, freshCount, bestRssi, freshInRange, scanHealthy), freshInRange);
+            }
+        }
+
+        private string BuildPresenceSummary(List<BoundDevice> enabled, int inRangeCount, short bestRssi, bool isInRange, bool scanHealthy)
         {
             if (!scanHealthy && !isInRange)
                 return "正在重新寻找设备";
 
             if (enabled.Count == 1)
             {
-                var name = string.IsNullOrWhiteSpace(enabled[0].DisplayName) ? "设备" : enabled[0].DisplayName;
+                var device = enabled[0];
+                var name = string.IsNullOrWhiteSpace(device.DisplayName) ? "设备" : device.DisplayName;
+                var battery = isInRange && device.HasBattery ? "  ·  " + device.BatteryText : "";
                 if (isInRange)
-                    return bestRssi > -100 ? $"{name} 在附近  ·  {bestRssi} dBm" : $"{name} 在附近";
+                    return bestRssi > -100 ? $"{name} 在附近  ·  {bestRssi} dBm{battery}" : $"{name} 在附近{battery}";
                 return $"{name} 不在附近";
             }
 
@@ -521,6 +546,13 @@ namespace UnlockServer
                 return rssi >= rssiyuzhi;
             if (previous) return rssi >= rssiyuzhi - half;
             return rssi >= rssiyuzhi + half;
+        }
+
+        private void DropUnlockClickDuringTest()
+        {
+            if (!LocalUnlock.ConsumeUnlockNow(out _)) return;
+            LocalUnlock.ClearUnlockHint();
+            LogHelper.WriteLine("解锁测试进行中，忽略点击解锁");
         }
 
         private void HandleClickUnlock(uint targetSession, bool deviceHere)
@@ -712,24 +744,14 @@ namespace UnlockServer
             lastUnLockTime = DateTime.Now;
             _deviceEnteredTime = null;
 
-            if (useLocalUnlock && LocalUnlock.CanUnlock())
+            if (LocalUnlock.CanUnlock())
             {
                 var local = LocalUnlock.RequestUnlock(targetSession);
-                LogHelper.WriteLine($"本机解锁结果: {local}");
-                if (local) return true;
+                LogHelper.WriteLine($"解锁结果: {local}");
+                return local;
             }
 
-            // 旧远程服务不支持会话寻址，显式本机点击不能回退并解开错误会话。
-            if (targetSession.HasValue) return false;
-
-            if (WanClient.isConfigVal())
-            {
-                var remote = WanClient.UnlockPc();
-                LogHelper.WriteLine($"远程解锁结果: {remote}");
-                return remote;
-            }
-
-            LogHelper.WriteLine("无法解锁：请先启用本机解锁，或配置远程解锁服务");
+            LogHelper.WriteLine("无法解锁：请先到「解锁」页填写密码并启用");
             return false;
         }
 
@@ -742,18 +764,28 @@ namespace UnlockServer
                 return false;
             }
 
-            if (!LocalUnlock.CanUnlock() && !WanClient.isConfigVal())
+            if (!LocalUnlock.CanUnlock())
             {
-                error = "请先启用本机解锁，或配置远程解锁服务。";
+                error = "请先到「解锁」页填写密码并启用。";
                 return false;
             }
 
-            if (sessionSwitchClass == null)
-                sessionSwitchClass = new SessionSwitchClass();
+            lock (lockLock)
+            {
+                if (_unlockTestRunning)
+                {
+                    error = "已有解锁测试在进行。";
+                    return false;
+                }
 
-            sessionSwitchClass.dolocking = true;
-            sessionSwitchClass.isLockBySoft = true;
-            _unlockTestRunning = true;
+                if (sessionSwitchClass == null)
+                    sessionSwitchClass = new SessionSwitchClass();
+
+                sessionSwitchClass.dolocking = true;
+                sessionSwitchClass.isLockBySoft = true;
+                DropUnlockClickDuringTest();
+                _unlockTestRunning = true;
+            }
 
             var wait = delaySeconds > 0 ? delaySeconds : 5;
             Task.Run(() =>
@@ -765,10 +797,7 @@ namespace UnlockServer
                     DoLock();
                     Thread.Sleep(wait * 1000);
                     sessionSwitchClass.dounlocking = true;
-                    var prevLocal = useLocalUnlock;
-                    useLocalUnlock = LocalUnlock.CanUnlock() || prevLocal;
-                    try { ok = DoUnlock(); }
-                    finally { useLocalUnlock = prevLocal; }
+                    ok = DoUnlock();
                     LogHelper.WriteLine($"解锁测试结果: {ok}");
                 }
                 catch (Exception ex)
@@ -777,7 +806,11 @@ namespace UnlockServer
                 }
                 finally
                 {
-                    _unlockTestRunning = false;
+                    lock (lockLock)
+                    {
+                        DropUnlockClickDuringTest();
+                        _unlockTestRunning = false;
+                    }
                     var done = UnlockTestFinished;
                     if (done != null)
                     {

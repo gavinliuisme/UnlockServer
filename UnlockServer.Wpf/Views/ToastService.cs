@@ -10,6 +10,22 @@ namespace UnlockServer.Views
 {
     public static class ToastService
     {
+        private static ActionToast _actionToast;
+        public static event Action ActionToastClosed;
+        public static bool HasActionToast => _actionToast != null && !_actionToast.IsClosed;
+
+        internal static void NoteActionToast(ActionToast toast)
+        {
+            _actionToast = toast;
+        }
+
+        internal static void NoteActionToastClosed(ActionToast toast)
+        {
+            if (!ReferenceEquals(_actionToast, toast)) return;
+            _actionToast = null;
+            ActionToastClosed?.Invoke();
+        }
+
         public static void Show(string message, int seconds = 4)
         {
             var app = Application.Current;
@@ -57,7 +73,10 @@ namespace UnlockServer.Views
                 ShowCore();
             else
                 app.Dispatcher.Invoke(ShowCore);
-            return toast ?? ActionToast.Empty;
+            toast = toast ?? ActionToast.Empty;
+            if (!ReferenceEquals(toast, ActionToast.Empty))
+                NoteActionToast(toast);
+            return toast;
         }
 
         internal static Window CreateWindow()
@@ -116,6 +135,7 @@ namespace UnlockServer.Views
         private DispatcherTimer _timer;
         private TextBlock _title;
         private bool _closed;
+        public bool IsClosed => _closed;
         private int _remain;
         private string _titleText;
         private Action _onCancel;
@@ -207,6 +227,7 @@ namespace UnlockServer.Views
             try { _window?.Close(); } catch { }
             _timer = null;
             _window = null;
+            ToastService.NoteActionToastClosed(this);
         }
 
         public void Dispose() => Dismiss();

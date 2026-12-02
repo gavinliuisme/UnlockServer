@@ -9,6 +9,9 @@
     <!-- Exercise production decision/UI code with deterministic platform doubles.
          No Bluetooth hardware, credentials or real LockWorkStation calls. -->
     <Compile Include="../../UnlockServer.Wpf/Utils/UnlockManager.cs" Link="UnlockManager.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/Fcc1Battery.cs" Link="Fcc1Battery.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/RssiWindow.cs" Link="RssiWindow.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Utils/LowBatteryAlert.cs" Link="LowBatteryAlert.cs" />
     <Compile Include="../../UnlockServer.Wpf/ViewModels/DeviceListViewModel.cs" Link="DeviceListViewModel.cs" />
     <Compile Include="../../UnlockServer.Wpf/ViewModels/ViewModelBase.cs" Link="ViewModelBase.cs" />
     <Compile Include="../../UnlockServer.Wpf/ViewModels/RelayCommand.cs" Link="RelayCommand.cs" />

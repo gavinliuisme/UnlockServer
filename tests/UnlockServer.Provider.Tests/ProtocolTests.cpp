@@ -56,7 +56,7 @@ static std::string Read(const std::wstring& path)
 }
 static void SaveDummyCredential(const char* username = "ProtocolTestUser")
 {
-    // This old-format record deliberately contains the other user's stale SID.
+    // 旧格式故意带上另一个用户的过期 SID，匹配时不能使用它。
     std::string value = std::string(".\n") + username + "\nNotARealPassword\nS-1-5-21-1-2-3-1001";
     DATA_BLOB input = { static_cast<DWORD>(value.size()), (BYTE*)value.data() }, encrypted = {};
     Check(CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_LOCAL_MACHINE, &encrypted) != FALSE,
@@ -161,7 +161,6 @@ static void CheckAccountAssociation()
     credential->Release();
     provider->Release();
 }
-
 int wmain(int argc, wchar_t** argv)
 {
     if (argc != 2) return 2;
@@ -216,6 +215,28 @@ int wmain(int argc, wchar_t** argv)
         Check(Read(Paths().result) == std::to_string(token) + "|ok", "successful authentication acknowledges original token");
         cred->Release();
         CheckAccountAssociation();
+
+        UnlockNotifyState notify = {};
+        ULONGLONG nowTick = GetTickCount64();
+        auto firstNotify = DecideUnlockNotify(notify, nowTick, 100);
+        Check(firstNotify.swipe && firstNotify.notify, "new token swipes once and notifies");
+        CommitUnlockNotify(&notify, nowTick, 100, firstNotify, true);
+        auto sameNotify = DecideUnlockNotify(notify, nowTick + 100, 100);
+        Check(!sameNotify.swipe && !sameNotify.notify, "same token does not swipe again");
+        auto retryNotify = DecideUnlockNotify(notify, nowTick + 2000, 100);
+        Check(!retryNotify.swipe && retryNotify.notify, "same token notifies again without swiping");
+        auto nextNotify = DecideUnlockNotify(notify, nowTick + 2100, 200);
+        Check(nextNotify.swipe && nextNotify.notify, "new token swipes again");
+
+        auto collapsed = MatchSignInOptions(L"SignInOptionsLink", L"登录选项", L"对选定的用户显示可用登录选项列表");
+        Check(collapsed.found && collapsed.showList && !collapsed.hideList, "collapsed sign-in options should expand");
+        auto opened = MatchSignInOptions(L"SignInOptionsLink", L"登录选项", L"对选定的用户隐藏可用登录选项列表");
+        Check(opened.found && opened.hideList && !opened.showList, "expanded sign-in options stay open");
+        auto english = MatchSignInOptions(nullptr, L"Sign-in options", L"Show the available sign-in options list for the selected user");
+        Check(english.found && english.showList && !english.hideList, "english sign-in options link is recognized");
+        auto password = MatchSignInOptions(L"Password", L"密码", nullptr);
+        Check(!password.found && !password.showList && !password.hideList, "password field is not the sign-in options link");
+
         printf("Provider protocol tests passed without calling Windows logon.\n");
         return 0;
     }

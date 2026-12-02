@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
@@ -17,14 +18,15 @@ namespace UnlockServer.ViewModels
     {
         private readonly ConfigService _configService;
         private UnlockManager _unlockManager;
+        private readonly LowBatteryAlert _lowBattery = new LowBatteryAlert();
+        private readonly List<string> _pendingLowBattery = new List<string>();
         private AppSettings _settings;
         private string _statusText = "就绪";
         private string _currentRssi = "--";
         private bool _isDeviceInRange;
-        private bool _isConnected;
         private bool _isMonitoring;
         private int _selectedTab;
-        private string _localUnlockStatus = "尚未安装本机解锁组件";
+        private string _localUnlockStatus = "尚未启用";
         private readonly DispatcherTimer _autoSaveTimer;
         private volatile int _monitorVersion;
         private bool _suspendAutoSave;
@@ -65,12 +67,6 @@ namespace UnlockServer.ViewModels
             set => SetProperty(ref _isDeviceInRange, value);
         }
 
-        public bool IsConnected
-        {
-            get => _isConnected;
-            set => SetProperty(ref _isConnected, value);
-        }
-
         public bool IsMonitoring
         {
             get => _isMonitoring;
@@ -99,7 +95,7 @@ namespace UnlockServer.ViewModels
 
         public bool HasMultipleDevices => BoundDevices.Count > 1;
 
-        public string InstallButtonText => LocalUnlock.IsProviderRegistered() ? "更新密码" : "启用本机解锁";
+        public string InstallButtonText => LocalUnlock.IsProviderRegistered() ? "更新密码" : "启用自动登录";
 
         public string SetupHint
         {
@@ -108,7 +104,7 @@ namespace UnlockServer.ViewModels
                 if (BoundDevices.Count == 0)
                     return "下一步：添加手机、手表或鼠标，靠近时解锁，离开时锁屏。";
                 if (!LocalUnlock.CanUnlock())
-                    return "下一步：到「解锁」页填写 Windows 登录密码（不是 PIN），再点启用。";
+                    return "下一步：到「解锁」页填写 Windows 登录密码（不是 PIN），再点启用自动登录。";
                 if (!Settings.AutoLock && !Settings.AutoUnlock)
                     return "下一步：到「规则」页打开自动锁屏或自动解锁。";
                 return "";
@@ -133,11 +129,11 @@ namespace UnlockServer.ViewModels
         public ICommand SearchDeviceCommand { get; }
         public ICommand LockScreenCommand { get; }
         public ICommand ToggleMonitoringCommand { get; }
-        public ICommand ShowWindowCommand { get; }
-        public ICommand ExitCommand { get; }
-        public ICommand TestServerCommand { get; }
         public ICommand SelectTabCommand { get; }
         public ICommand RemoveDeviceCommand { get; }
+        public ICommand BeginRenameCommand { get; }
+        public ICommand CommitRenameCommand { get; }
+        public ICommand CancelRenameCommand { get; }
         public ICommand InstallLocalUnlockCommand { get; }
         public ICommand UninstallLocalUnlockCommand { get; }
         public ICommand TestUnlockCommand { get; }
@@ -165,19 +161,20 @@ namespace UnlockServer.ViewModels
                 PersistSettings(false);
             };
             Settings.PropertyChanged += SettingsOnPropertyChanged;
+            ToastService.ActionToastClosed += OnActionToastClosed;
 
             SearchDeviceCommand = new RelayCommand(SearchDevice);
             LockScreenCommand = new RelayCommand(LockScreen);
             ToggleMonitoringCommand = new RelayCommand(ToggleMonitoring);
-            ShowWindowCommand = new RelayCommand(ShowWindow);
-            ExitCommand = new RelayCommand(ExitApplication);
-            TestServerCommand = new RelayCommand(TestServer);
             SelectTabCommand = new RelayCommand(p =>
             {
                 if (p != null && int.TryParse(p.ToString(), out var tab))
                     SelectedTab = tab;
             });
             RemoveDeviceCommand = new RelayCommand(RemoveDevice);
+            BeginRenameCommand = new RelayCommand(BeginRename);
+            CommitRenameCommand = new RelayCommand(CommitRename);
+            CancelRenameCommand = new RelayCommand(CancelRename);
             InstallLocalUnlockCommand = new RelayCommand(InstallLocalUnlock);
             UninstallLocalUnlockCommand = new RelayCommand(UninstallLocalUnlock);
             TestUnlockCommand = new RelayCommand(TestUnlock, _ => CanTestUnlock);
@@ -190,6 +187,12 @@ namespace UnlockServer.ViewModels
         {
             if (_suspendAutoSave) return;
             if (e.PropertyName == nameof(AppSettings.Devices)) return;
+            if (e.PropertyName == nameof(AppSettings.LowBatteryNotify) && Settings.LowBatteryNotify)
+            {
+                _lowBattery.Reset();
+                foreach (var device in BoundDevices)
+                    ConsiderLowBattery(device);
+            }
             _autoSaveTimer.Stop();
             _autoSaveTimer.Start();
         }
@@ -206,9 +209,7 @@ namespace UnlockServer.ViewModels
                     return;
                 }
 
-                WanClient.reloadConfig();
-                if (Settings.UseLocalUnlock &&
-                    !string.IsNullOrEmpty(Settings.Username) &&
+                if (!string.IsNullOrEmpty(Settings.Username) &&
                     !string.IsNullOrEmpty(Settings.Password))
                 {
                     LocalUnlock.SaveCredential(Settings.Username, Settings.Password);
@@ -229,30 +230,13 @@ namespace UnlockServer.ViewModels
             }
         }
 
-        private void TestServer(object parameter)
-        {
-            try
-            {
-                _configService.SaveSettings(Settings);
-                WanClient.reloadConfig();
-                if (WanClient.TestServer(out var message))
-                    MessageDialog.ShowSuccess(message);
-                else
-                    MessageDialog.ShowWarning(message);
-            }
-            catch (Exception ex)
-            {
-                MessageDialog.ShowError("测试连接失败: " + ex.Message);
-            }
-        }
-
         private void InstallLocalUnlock(object parameter)
         {
             try
             {
                 if (string.IsNullOrEmpty(Settings.Username) || string.IsNullOrEmpty(Settings.Password))
                 {
-                    MessageDialog.ShowWarning("请先填写 Windows 用户名和密码，再安装本机解锁。");
+                    MessageDialog.ShowWarning("请先填写 Windows 用户名和密码。");
                     return;
                 }
 
@@ -262,22 +246,22 @@ namespace UnlockServer.ViewModels
                 if (LocalUnlock.IsProviderRegistered())
                 {
                     RefreshLocalUnlockStatus();
-                    MessageDialog.ShowSuccess("本机解锁凭据已更新。");
+                    MessageDialog.ShowSuccess("密码已更新。");
                     return;
                 }
 
-                if (!MessageDialog.ShowConfirm("将安装本机解锁组件，锁屏后可由本机直接解锁。是否继续？"))
+                if (!MessageDialog.ShowConfirm("将安装锁屏登录组件。启用后，靠近绑定设备会自动解开锁屏。是否继续？"))
                     return;
 
                 if (LocalUnlock.RelaunchElevatedToInstall())
                 {
                     RefreshLocalUnlockStatus();
-                    MessageDialog.ShowSuccess("本机解锁已启用。之后靠近绑定设备即可自动解锁，无需远程服务。");
+                    MessageDialog.ShowSuccess("已启用。靠近绑定设备即可自动解锁。");
                 }
                 else
                 {
                     RefreshLocalUnlockStatus();
-                    MessageDialog.ShowWarning("安装未完成。也可继续使用远程解锁服务作为备用。");
+                    MessageDialog.ShowWarning("安装未完成，请再试一次。");
                 }
             }
             catch (Exception ex)
@@ -292,20 +276,19 @@ namespace UnlockServer.ViewModels
             {
                 if (!CanUninstallLocalUnlock)
                 {
-                    MessageDialog.ShowWarning("尚未安装本机解锁组件。");
+                    MessageDialog.ShowWarning("尚未启用。");
                     return;
                 }
 
-                if (!MessageDialog.ShowConfirm("将卸载锁屏解锁组件，并删除已保存的 Windows 密码。锁屏后需用密码或 PIN 登录。是否继续？"))
+                if (!MessageDialog.ShowConfirm("将卸载锁屏登录组件。之后锁屏需要手动登录。是否继续？"))
                     return;
 
                 var ok = LocalUnlock.RelaunchElevatedToUninstall();
-                Settings.UseLocalUnlock = false;
                 PersistSettings(false);
                 RefreshLocalUnlockStatus();
 
                 if (ok || !LocalUnlock.IsProviderRegistered())
-                    MessageDialog.ShowSuccess("本机解锁已卸载。锁屏图标会在下次锁屏后消失。");
+                    MessageDialog.ShowSuccess("已卸载。锁屏上的图标会在下次锁屏后消失。");
                 else
                     MessageDialog.ShowWarning("卸载未完成。可再试一次，或锁屏一次后再卸载。");
             }
@@ -397,10 +380,45 @@ namespace UnlockServer.ViewModels
             SyncBoundDevicesToManager(false);
         }
 
+        private void BeginRename(object parameter)
+        {
+            var device = parameter as BoundDevice;
+            if (device == null) return;
+            foreach (var other in BoundDevices)
+            {
+                if (!ReferenceEquals(other, device) && other.IsRenaming)
+                    CommitRename(other);
+            }
+            device.RenameDraft = device.Name ?? "";
+            device.IsRenaming = true;
+        }
+
+        public void CommitRename(object parameter)
+        {
+            var device = parameter as BoundDevice;
+            if (device == null || !device.IsRenaming) return;
+            var name = (device.RenameDraft ?? "").Trim();
+            device.IsRenaming = false;
+            if (string.Equals(device.Name ?? "", name, StringComparison.Ordinal))
+                return;
+            device.Name = name;
+            _configService.SaveDeviceList(BoundDevices);
+        }
+
+        private void CancelRename(object parameter)
+        {
+            var device = parameter as BoundDevice;
+            if (device == null) return;
+            device.IsRenaming = false;
+        }
+
         private void RemoveDevice(object parameter)
         {
             var device = parameter as BoundDevice;
             if (device == null) return;
+            var name = string.IsNullOrWhiteSpace(device.DisplayName) ? "该设备" : device.DisplayName;
+            if (!MessageDialog.ShowConfirm("确定移除「" + name + "」吗？移除后将不再用它解锁或锁屏。"))
+                return;
             BoundDevices.Remove(device);
             Settings.Devices = BoundDevices.ToList();
             _configService.SaveSettings(Settings);
@@ -443,7 +461,7 @@ namespace UnlockServer.ViewModels
             RefreshSetupHint();
 
             if (!LocalUnlock.CanUnlock())
-                ToastService.Show("已添加设备。请到「解锁」页填写 Windows 密码并启用本机解锁。");
+                ToastService.Show("已添加设备。请到「解锁」页填写 Windows 密码并启用自动登录。");
             else if (!Settings.AutoLock && !Settings.AutoUnlock)
                 ToastService.Show("已添加设备。可到「规则」页打开自动锁屏/解锁。");
             else
@@ -487,17 +505,6 @@ namespace UnlockServer.ViewModels
             StartMonitoring();
         }
 
-        private void ShowWindow(object parameter) => OnRequestShowWindow?.Invoke(this, EventArgs.Empty);
-
-        private void ExitApplication(object parameter)
-        {
-            if (MessageDialog.ShowConfirm("是否退出程序？"))
-            {
-                StopMonitoring();
-                OnRequestExit?.Invoke(this, EventArgs.Empty);
-            }
-        }
-
         public void Initialize()
         {
             if (BoundDevices.Count > 0)
@@ -532,8 +539,7 @@ namespace UnlockServer.ViewModels
                     actionWarnSeconds = Settings.ActionWarnSeconds,
                     lockOnlyWhenIdle = Settings.LockOnlyWhenIdle,
                     idleLockSeconds = Settings.IdleLockSeconds,
-                    requireAllDevices = Settings.RequireAllDevices,
-                    useLocalUnlock = Settings.UseLocalUnlock
+                    requireAllDevices = Settings.RequireAllDevices
                 };
                 _unlockManager.SetBoundDevices(BoundDevices);
                 _unlockManager.UpdategRssi = UpdateRssiDisplay;
@@ -555,9 +561,10 @@ namespace UnlockServer.ViewModels
                     InitializeUnlockManager();
                 SyncBoundDevicesToManager(false);
                 _unlockManager?.Start();
+                BluetoothService.Shared.BatteryObserved -= OnBatteryObserved;
+                BluetoothService.Shared.BatteryObserved += OnBatteryObserved;
                 IsMonitoring = true;
                 StatusText = "监控中";
-                IsConnected = true;
             }
             catch (Exception ex)
             {
@@ -571,10 +578,10 @@ namespace UnlockServer.ViewModels
             _monitorVersion++;
             try
             {
+                BluetoothService.Shared.BatteryObserved -= OnBatteryObserved;
                 _unlockManager?.Stop();
                 IsMonitoring = false;
                 StatusText = "已停止";
-                IsConnected = false;
                 CurrentRssi = "--";
             }
             catch (Exception ex)
@@ -608,7 +615,7 @@ namespace UnlockServer.ViewModels
             }));
         }
 
-        private void UpdateDevicePresence(string address, short rssi, bool inRange, string status)
+        private void UpdateDevicePresence(string address, short rssi, bool inRange, string status, int? batteryPercent, int chargeState)
         {
             var version = _monitorVersion;
             Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
@@ -620,6 +627,55 @@ namespace UnlockServer.ViewModels
                 device.Rssi = rssi;
                 device.IsInRange = inRange;
                 device.StatusText = status;
+                if (inRange && batteryPercent.HasValue)
+                {
+                    device.ChargeState = chargeState;
+                    device.BatteryPercent = batteryPercent;
+                }
+            }));
+        }
+
+        private void OnBatteryObserved(string address, int? percent, int chargeState)
+        {
+            var version = _monitorVersion;
+            Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
+            {
+                if (!IsMonitoring || version != _monitorVersion) return;
+                var device = BoundDevices.FirstOrDefault(d =>
+                    address.Equals(d.NormalizedAddress, StringComparison.OrdinalIgnoreCase));
+                if (device == null) return;
+                device.ChargeState = percent.HasValue ? chargeState : 0;
+                device.BatteryPercent = percent;
+                _unlockManager?.RefreshPresenceText();
+                if (percent.HasValue)
+                    ConsiderLowBattery(device);
+            }));
+        }
+
+        private void ConsiderLowBattery(BoundDevice device)
+        {
+            if (device == null) return;
+            if (!_lowBattery.ShouldNotify(device.NormalizedAddress, Settings.LowBatteryNotify,
+                device.BatteryPercent, device.ChargeState, Settings.LowBatteryPercent))
+                return;
+            var message = device.DisplayName + " 电量 " + device.BatteryPercent + "%";
+            if (ToastService.HasActionToast)
+            {
+                _pendingLowBattery.Add(message);
+                return;
+            }
+            ToastService.Show(message, 6);
+        }
+
+        private void OnActionToastClosed()
+        {
+            if (_pendingLowBattery.Count == 0) return;
+            Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
+            {
+                if (ToastService.HasActionToast || _pendingLowBattery.Count == 0) return;
+                foreach (var message in _pendingLowBattery)
+                    ToastService.Show(message, 6);
+                _pendingLowBattery.Clear();
             }));
         }
 
@@ -638,7 +694,6 @@ namespace UnlockServer.ViewModels
                 Settings.ManualLock,
                 Settings.ManualUnlock,
                 Settings.RequireAllDevices,
-                Settings.UseLocalUnlock,
                 Settings.LockOnlyWhenIdle,
                 Settings.IdleLockSeconds,
                 Settings.LockWhenSeen);
@@ -664,7 +719,5 @@ namespace UnlockServer.ViewModels
         }
 
         public event EventHandler<int> OnRequestSearchDevice;
-        public event EventHandler OnRequestShowWindow;
-        public event EventHandler OnRequestExit;
     }
 }
