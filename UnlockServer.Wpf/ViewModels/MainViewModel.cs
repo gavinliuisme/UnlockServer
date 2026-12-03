@@ -628,9 +628,9 @@ namespace UnlockServer.ViewModels
                 device.Rssi = rssi;
                 device.IsInRange = inRange;
                 device.StatusText = status;
-                if (inRange && batteryPercent.HasValue)
+                if (inRange)
                 {
-                    device.ChargeState = chargeState;
+                    device.ChargeState = batteryPercent.HasValue ? chargeState : 0;
                     device.BatteryPercent = batteryPercent;
                 }
             }));

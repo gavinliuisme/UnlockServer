@@ -130,6 +130,7 @@
     <Compile Include="Utils\AutoStartHelper.cs" />
     <Compile Include="Utils\BluetoothDiscover.cs" />
     <Compile Include="Utils\Fcc1Battery.cs" />
+    <Compile Include="Utils\UuidBattery.cs" />
     <Compile Include="Utils\LocalUnlock.cs" />
     <Compile Include="Utils\LowBatteryAlert.cs" />
     <Compile Include="Utils\SessionUnlockChannel.cs" />

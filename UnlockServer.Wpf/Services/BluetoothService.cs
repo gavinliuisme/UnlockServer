@@ -592,7 +592,9 @@ namespace UnlockServer.Services
                     _advWatcher.SignalStrengthFilter.InRangeThresholdInDBm = -90;
                     _advWatcher.SignalStrengthFilter.OutOfRangeThresholdInDBm = -100;
                     _advWatcher.SignalStrengthFilter.OutOfRangeTimeout = TimeSpan.FromSeconds(5);
-                    _advWatcher.SignalStrengthFilter.SamplingInterval = TimeSpan.FromSeconds(1);
+                    // 大于 0 时 Windows 只按间隔上报平均 RSSI，Service UUID 可能仍是进入范围时的那一包。
+                    // 充电状态因此要等缓存换掉才变。0 表示每个广播都带上自己的内容。
+                    _advWatcher.SignalStrengthFilter.SamplingInterval = TimeSpan.Zero;
                 }
                 catch { }
 
@@ -647,9 +649,10 @@ namespace UnlockServer.Services
             var rssi = AverageRssi(address, args.RawSignalStrengthInDBm);
             int? battery = null;
             var charge = 0;
-            if (TryReadFcc1(args.Advertisement, out var percent, out charge))
+            var readBattery = TryReadBattery(args.Advertisement, out var percent, out charge);
+            if (readBattery)
                 battery = percent;
-            bool cleared;
+            bool cleared = false;
             lock (_scanLock)
             {
                 var now = DateTime.Now;
@@ -661,6 +664,7 @@ namespace UnlockServer.Services
                         ClearStall();
                 }
                 Upsert(address, name, rssi, "BLE", false, observedAt);
+                // 这一包没有电量时不立刻改显示。连续 5 秒都检测不到，再清掉上次电量。
                 cleared = ApplyBattery(address, battery, charge, observedAt);
             }
             if (battery.HasValue)
@@ -1101,23 +1105,36 @@ namespace UnlockServer.Services
             return window.TryGetAverage(now, out var average) ? average : rssi;
         }
 
-        private static bool TryReadFcc1(BluetoothLEAdvertisement advertisement, out int percent, out int charge)
+        private static bool TryReadBattery(BluetoothLEAdvertisement advertisement, out int percent, out int charge)
         {
             percent = 0;
             charge = 0;
-            var sections = advertisement?.DataSections;
-            if (sections == null) return false;
-            foreach (var section in sections)
+            if (advertisement == null) return false;
+
+            var uuids = new List<string>();
+            var serviceUuids = advertisement.ServiceUuids;
+            if (serviceUuids != null)
             {
-                var buffer = section.Data;
-                if (buffer == null || buffer.Length == 0) continue;
-                var bytes = new byte[(int)buffer.Length];
-                using (var reader = DataReader.FromBuffer(buffer))
-                    reader.ReadBytes(bytes);
-                if (Fcc1Battery.TryParse(section.DataType, bytes, out percent, out charge))
-                    return true;
+                foreach (var uuid in serviceUuids)
+                    uuids.Add(uuid.ToString("N"));
             }
-            return false;
+
+            var sections = new List<UuidBattery.Section>();
+            var dataSections = advertisement.DataSections;
+            if (dataSections != null)
+            {
+                foreach (var section in dataSections)
+                {
+                    var buffer = section.Data;
+                    if (buffer == null || buffer.Length == 0) continue;
+                    var bytes = new byte[(int)buffer.Length];
+                    using (var reader = DataReader.FromBuffer(buffer))
+                        reader.ReadBytes(bytes);
+                    sections.Add(new UuidBattery.Section(section.DataType, bytes));
+                }
+            }
+
+            return UuidBattery.TryRead(uuids, sections, out percent, out charge);
         }
 
         private void LoadPairedDevices(int generation, int type)

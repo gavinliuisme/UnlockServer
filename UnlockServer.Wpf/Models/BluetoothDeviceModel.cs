@@ -98,7 +98,7 @@ namespace UnlockServer.Models
         }
 
         /// <summary>
-        /// FCC1 电量百分比。没有扫描响应电量时为空。
+        /// 广播电量百分比。UUID 和 FCC1 都没有时为空。
         /// </summary>
         public int? BatteryPercent
         {
@@ -107,12 +107,12 @@ namespace UnlockServer.Models
         }
 
         /// <summary>
-        /// 连续这么久只收到没有 FCC1 的广播，就清掉上次电量。
+        /// 连续这么久只收到没有电量的广播，就清掉上次电量。
         /// </summary>
         public const int BatteryMissingSeconds = 5;
 
         /// <summary>
-        /// 最近一次收到 FCC1 的时间。没有电量时为默认值。
+        /// 最近一次收到电量的时间。没有电量时为默认值。
         /// </summary>
         public DateTime BatterySeen { get; set; }
 

@@ -386,6 +386,59 @@ class Program
             Tick(manager);
             Assert(reported == null, "device out of range must clear battery");
         });
+        Test("uuid battery is preferred over fcc1", () =>
+        {
+            const string plain = "8e6b7e54-5b6e-4b8f-9e9d-1f0c2a3b4c5d";
+            const string chargedUuid = "8e6b7e54-5b6e-4b8f-9e9d-1fb17e55015b";
+            const string idleUuid = "8e6b7e54-5b6e-4b8f-9e9d-1fb17e280017";
+            const string customUuid = "00112233-4455-6677-8899-aab17e0702f5";
+            var brokenUuid = chargedUuid.Substring(0, chargedUuid.Length - 2) + "00";
+            Assert(UuidBattery.TryParse(chargedUuid, out var percent, out var charge) && percent == 85 && charge == 1, "uuid 85 charging");
+            Assert(UuidBattery.TryParse(idleUuid, out percent, out charge) && percent == 40 && charge == 0, "uuid 40 idle");
+            Assert(!UuidBattery.TryParse(plain, out percent, out charge), "plain uuid has no battery");
+            Assert(!UuidBattery.TryParse(brokenUuid, out percent, out charge), "bad crc");
+            Assert(UuidBattery.TryParse(customUuid, out percent, out charge) && percent == 7 && charge == 2, "custom uuid 7 full");
+            Assert(UuidBattery.TryParse(Guid.Parse(chargedUuid), out percent, out charge) && percent == 85 && charge == 1, "guid form");
+            Assert(!UuidBattery.TryParse("8e6b7e54-5b6e-4b8f-9e9d-1fb17e3203cb", out percent, out charge), "charge above 2");
+            Assert(!UuidBattery.TryParse("8e6b7e54-5b6e-4b8f-9e9d-1fb17e6500a5", out percent, out charge), "uuid percent over 100");
+            Assert(UuidBattery.TryRead(new[] { brokenUuid, chargedUuid }, null, out percent, out charge)
+                && percent == 85 && charge == 1, "later valid uuid");
+
+            var fcc1 = new[] { new UuidBattery.Section(0x16, new byte[] { 0xC1, 0xFC, 10, 0 }) };
+            Assert(UuidBattery.TryRead(new[] { chargedUuid }, fcc1, out percent, out charge)
+                && percent == 85 && charge == 1, "uuid beats fcc1");
+            Assert(UuidBattery.TryRead(new[] { brokenUuid }, fcc1, out percent, out charge)
+                && percent == 10 && charge == 0, "bad uuid falls back to fcc1");
+
+            var bleCharged = new byte[]
+            {
+                0x54, 0x7E, 0x6B, 0x8E, 0x6E, 0x5B, 0x8F, 0x4B,
+                0x9E, 0x9D, 0x1F, 0xB1, 0x7E, 0x55, 0x01, 0x5B
+            };
+            var bleBrokenThenCharged = new byte[]
+            {
+                0x54, 0x7E, 0x6B, 0x8E, 0x6E, 0x5B, 0x8F, 0x4B,
+                0x9E, 0x9D, 0x1F, 0xB1, 0x7E, 0x55, 0x01, 0x00,
+                0x54, 0x7E, 0x6B, 0x8E, 0x6E, 0x5B, 0x8F, 0x4B,
+                0x9E, 0x9D, 0x1F, 0xB1, 0x7E, 0x55, 0x01, 0x5B
+            };
+            Assert(UuidBattery.TryParseBleList(bleCharged, out percent, out charge) && percent == 85 && charge == 1, "little-endian uuid");
+            Assert(UuidBattery.TryParseBleList(bleBrokenThenCharged, out percent, out charge)
+                && percent == 85 && charge == 1, "later little-endian uuid");
+            Assert(UuidBattery.TryRead(null, new[] { new UuidBattery.Section(0x07, bleCharged) }, out percent, out charge)
+                && percent == 85 && charge == 1, "raw uuid list");
+            var fcc1First = new[]
+            {
+                new UuidBattery.Section(0x16, new byte[] { 0xC1, 0xFC, 10, 0 }),
+                new UuidBattery.Section(0x07, bleCharged)
+            };
+            Assert(UuidBattery.TryRead(null, fcc1First, out percent, out charge)
+                && percent == 85 && charge == 1, "uuid section beats an earlier fcc1");
+            Assert(!UuidBattery.TryRead(null, fcc1, out percent, out charge), "empty uuid does not read battery");
+            Assert(!UuidBattery.TryRead(new string[0], fcc1, out percent, out charge), "no uuid does not read battery");
+            Assert(UuidBattery.TryParse("8e6b7e54-5b6e-4b8f-9e9d-1fb17e430075", out percent, out charge)
+                && percent == 67 && charge == 0, "air uuid 67 idle");
+        });
         Test("rssi window averages the last second", () =>
         {
             var now = DateTime.Now;
@@ -419,7 +472,7 @@ class Program
             var shown = new BluetoothDeviceModel { BatteryPercent = 98, ChargeState = 1, BatterySeen = now };
             Assert(!shown.ExpireBattery(now.AddSeconds(2)) && shown.BatteryPercent == 98, "recent battery stays");
             Assert(shown.ExpireBattery(shown.BatterySeen.AddSeconds(BluetoothDeviceModel.BatteryMissingSeconds))
-                && shown.BatteryPercent == null, "missing fcc1 clears battery");
+                && shown.BatteryPercent == null, "missing battery clears display");
             Assert(!alert.ShouldNotify("aa", true, null, 0, 20), "clearing the display does not rearm");
             Assert(!alert.ShouldNotify("aa", true, 17, 0, 20), "still quiet after the stale percent is removed");
         });
