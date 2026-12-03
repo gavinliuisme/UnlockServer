@@ -2,7 +2,7 @@
 
 用附近的蓝牙设备自动锁定 / 解锁 Windows 的小工具。
 
-WPF 版（v2.3.2）在 [`UnlockServer.Wpf`](UnlockServer.Wpf)：支持多设备、本机直接解锁（凭据提供程序），以及 BLE 广播近场检测。
+WPF 版（v2.4.2）在 [`UnlockServer.Wpf`](UnlockServer.Wpf)：支持多设备、本机直接解锁（凭据提供程序），以及 BLE 广播近场检测。经典蓝牙设备可以单独自动连接。
 
 Issue 整理与处理说明见 [`docs/issues.md`](docs/issues.md)。
 
@@ -25,7 +25,7 @@ Issue 整理与处理说明见 [`docs/issues.md`](docs/issues.md)。
 
 ## 下载
 
-- GitHub：[Releases](https://github.com/zixing131/UnlockServer/releases)
+- GitHub：[Releases](https://github.com/gavinliuisme/UnlockServer/releases)
 - 历史蓝奏云：https://wwt.lanzouy.com/ieds50a0g7gf 密码 `52pj`
 
 源码编译请打开 `UnlockServer.Wpf`（.NET Framework 4.8）。
@@ -37,10 +37,26 @@ Issue 整理与处理说明见 [`docs/issues.md`](docs/issues.md)。
 - **滞后**避免在阈值附近反复锁/解锁；**信号丢失超时**用于设备直接关机后锁屏。
 - **锁定 / 解锁延迟**是离开或进入后要持续多久才动作（解锁默认 3 秒）。
 - 「不干预人工锁定」时，开机后第一次系统锁屏仍允许自动解锁；之后 Win+L 不会自动开。
+- 经典设备卡片上的「自动连接」只负责耳机的麦克风和音频。关掉开关或停止监控不会断开已经连上的设备。
 
 常见限制：部分设备配对后不再广播，或连着手机时电脑扫不到，需要解除与手机的连接后再试。
 
 ## 更新
+
+**v2.4.2**
+
+- 经典蓝牙设备可单独打开自动连接，断开后重连麦克风和音频
+- 关闭自动连接或停止监控不再断开已经连上的设备
+
+**v2.4.1**
+
+- 修复蓝牙设备在场误判，并提高扫描和连接监听稳定性
+- 修复日志写入，锁屏组件按已配置的 Windows 账户匹配
+- 显示 FCC1 电量、托盘图标、低电量提醒和解锁通知
+
+**v2.4**
+
+- 修复远程桌面连接期间本机蓝牙解锁失效
 
 **v2.3.2**
 
