@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -99,16 +100,17 @@ namespace UnlockServer.Services
         private int _discoveryUsers;
         private volatile int _scanGeneration;
         private int EffectiveBluetoothType => _discoveryUsers > 0 ? 0 : _bluetoothType;
-        private DateTime _lastAdvertisement = DateTime.MinValue;
-        private DateTime _lastWatcherActivity = DateTime.MinValue;
-        private DateTime _startedAt = DateTime.MinValue;
-        private DateTime _lastAdvRestart = DateTime.MinValue;
-        private DateTime _lastWatcherRestart = DateTime.MinValue;
-        private DateTime _lastPinnedAttach = DateTime.MinValue;
-        private DateTime _holdUntil = DateTime.MinValue;
-        private DateTime _stallSince = DateTime.MinValue;
+        private long _lastAdvertisement = NoTimestamp;
+        private long _lastWatcherActivity = NoTimestamp;
+        private long _startedAt = NoTimestamp;
+        private long _lastAdvRestart = NoTimestamp;
+        private long _lastWatcherRestart = NoTimestamp;
+        private long _lastPinnedAttach = NoTimestamp;
+        private long _holdUntil = NoTimestamp;
+        private long _stallSince = NoTimestamp;
         private int? _pinnedAttachGeneration;
         private bool _attachPinnedAgain;
+        private const long NoTimestamp = long.MinValue;
         private const int StallHoldSeconds = 12;
         private const int RecoveryIntervalSeconds = 30;
         private const int ScanSilenceThresholdSeconds = 20;
@@ -134,6 +136,8 @@ namespace UnlockServer.Services
         }
 
         public event Action<string, int?, int> BatteryObserved;
+        public event EventHandler<BluetoothDeviceModel> DeviceDiscovered;
+        public event EventHandler<BluetoothDeviceModel> DeviceUpdated;
 
         public BluetoothService()
         {
@@ -151,21 +155,20 @@ namespace UnlockServer.Services
                 if (HasConnectedPinned()) return true;
                 // Device enumeration metadata is not proof that BLE advertisements are arriving.
                 var newest = EffectiveBluetoothType == 1 ? _lastWatcherActivity : _lastAdvertisement;
-                if (newest == DateTime.MinValue)
+                if (newest == NoTimestamp)
                     newest = _startedAt;
-                return (DateTime.Now - newest).TotalSeconds <= ScanSilenceThresholdSeconds;
+                return ElapsedSeconds(newest) <= ScanSilenceThresholdSeconds;
             }
         }
 
-        public bool IsRefreshing => DateTime.Now < _holdUntil;
+        public bool IsRefreshing => Stopwatch.GetTimestamp() < _holdUntil;
 
         public int ScanSilenceSeconds
         {
             get
             {
-                var from = _lastAdvertisement != DateTime.MinValue ? _lastAdvertisement : _startedAt;
-                if (from == DateTime.MinValue) return int.MaxValue;
-                return (int)(DateTime.Now - from).TotalSeconds;
+                var from = _lastAdvertisement != NoTimestamp ? _lastAdvertisement : _startedAt;
+                return (int)Math.Min(int.MaxValue, ElapsedSeconds(from));
             }
         }
 
@@ -328,21 +331,21 @@ namespace UnlockServer.Services
                     return IsRefreshing;
                 }
 
-                if (_stallSince == DateTime.MinValue)
-                    _stallSince = DateTime.Now;
+                if (_stallSince == NoTimestamp)
+                    _stallSince = Stopwatch.GetTimestamp();
 
-                return (DateTime.Now - _stallSince).TotalSeconds < StallHoldSeconds;
+                return ElapsedSeconds(_stallSince) < StallHoldSeconds;
             }
         }
 
         private void ClearStall()
         {
-            _stallSince = DateTime.MinValue;
+            _stallSince = NoTimestamp;
         }
 
         private void NoteWatcherActivity()
         {
-            _lastWatcherActivity = DateTime.Now;
+            _lastWatcherActivity = Stopwatch.GetTimestamp();
         }
 
         public void AddScanUser(bool discovery = false)
@@ -391,13 +394,13 @@ namespace UnlockServer.Services
                 if (IsScanning || _isDisposed) return;
                 StopWatchers();
                 RetainPinnedAndPaired();
-                _startedAt = DateTime.Now;
-                _lastAdvertisement = DateTime.MinValue;
-                _lastWatcherActivity = DateTime.MinValue;
-                _lastAdvRestart = DateTime.MinValue;
-                _lastWatcherRestart = DateTime.MinValue;
-                _lastPinnedAttach = DateTime.MinValue;
-                _holdUntil = DateTime.MinValue;
+                _startedAt = Stopwatch.GetTimestamp();
+                _lastAdvertisement = NoTimestamp;
+                _lastWatcherActivity = NoTimestamp;
+                _lastAdvRestart = NoTimestamp;
+                _lastWatcherRestart = NoTimestamp;
+                _lastPinnedAttach = NoTimestamp;
+                _holdUntil = NoTimestamp;
                 ClearStall();
                 IsScanning = true;
                 SyncWatchers();
@@ -421,7 +424,7 @@ namespace UnlockServer.Services
                 IsScanning = false;
                 _scanGeneration++;
                 _attachPinnedAgain = false;
-                _holdUntil = DateTime.MinValue;
+                _holdUntil = NoTimestamp;
                 _cleanupTimer.Stop();
                 _keepAliveTimer.Stop();
                 StopWatchers();
@@ -435,10 +438,10 @@ namespace UnlockServer.Services
             lock (_scanLock)
             {
                 if (!IsScanning || _isDisposed) return;
-                if (!force && (DateTime.Now - _lastWatcherRestart).TotalSeconds < 8) return;
-                _lastWatcherRestart = _lastAdvRestart = DateTime.Now;
+                if (!force && ElapsedSeconds(_lastWatcherRestart) < 8) return;
+                _lastWatcherRestart = _lastAdvRestart = Stopwatch.GetTimestamp();
                 // Repeated recovery must not indefinitely extend presence of an absent device.
-                if (_stallSince == DateTime.MinValue) _holdUntil = DateTime.Now.AddSeconds(4);
+                if (_stallSince == NoTimestamp) _holdUntil = Stopwatch.GetTimestamp() + 4 * Stopwatch.Frequency;
                 LogHelper.WriteLine($"重启蓝牙扫描: {reason}");
                 StopWatchers();
                 SyncWatchers();
@@ -467,21 +470,29 @@ namespace UnlockServer.Services
             var normalized = BluetoothDiscover.NormalizeAddress(address);
             if (string.IsNullOrEmpty(normalized)) return null;
 
+            var selectedType = type ?? _bluetoothType;
+            if (selectedType == 0)
+                return GetDeviceByAddress(normalized);
+
+            var deviceType = selectedType == 1 ? "Classic" : "BLE";
+            var timestamp = Stopwatch.GetTimestamp();
             var device = new BluetoothDeviceModel
             {
                 Name = string.IsNullOrEmpty(name) ? "手动添加" : name,
                 Address = normalized,
                 Rssi = -100,
-                Type = (type ?? _bluetoothType) == 1 ? "Classic" : "BLE",
+                Type = deviceType,
                 IsPaired = false,
-                LastSeen = DateTime.MinValue
+                LastSeen = DateTime.MinValue,
+                MetadataTimestamp = timestamp
             };
 
             device = _devices.AddOrUpdate(normalized, device, (_, existing) =>
             {
                 var copy = existing.Copy();
                 if (!string.IsNullOrEmpty(name)) copy.Name = name;
-                if (type.HasValue) copy.Type = type == 1 ? "Classic" : "BLE";
+                if (type.HasValue) copy.Type = deviceType;
+                copy.MetadataTimestamp = timestamp;
                 return copy;
             });
 
@@ -629,8 +640,8 @@ namespace UnlockServer.Services
             lock (_scanLock)
             {
                 if (!IsScanning || _isDisposed || EffectiveBluetoothType == 1) return;
-                if ((DateTime.Now - _lastAdvRestart).TotalSeconds < RecoveryIntervalSeconds) return;
-                _lastAdvRestart = DateTime.Now;
+                if (ElapsedSeconds(_lastAdvRestart) < RecoveryIntervalSeconds) return;
+                _lastAdvRestart = Stopwatch.GetTimestamp();
                 LogHelper.WriteLine($"恢复 BLE 广播扫描: {reason}");
                 StopAdvertisementWatcher();
                 StartAdvertisementWatcher();
@@ -645,7 +656,7 @@ namespace UnlockServer.Services
             if (string.IsNullOrEmpty(address)) return;
 
             var name = args.Advertisement?.LocalName;
-            var observedAt = args.Timestamp.LocalDateTime;
+            var observedAt = args.Timestamp.UtcDateTime;
             var rssi = AverageRssi(address, args.RawSignalStrengthInDBm);
             int? battery = null;
             var charge = 0;
@@ -655,15 +666,16 @@ namespace UnlockServer.Services
             bool cleared = false;
             lock (_scanLock)
             {
-                var now = DateTime.Now;
-                if (!IsScanning || !ReferenceEquals(sender, _advWatcher) || observedAt > now) return;
-                if (observedAt > _lastAdvertisement)
+                if (!IsScanning || !ReferenceEquals(sender, _advWatcher)) return;
+                var signalTime = GetSignalTimestamp(observedAt, DateTime.UtcNow, Stopwatch.GetTimestamp());
+                if (!signalTime.HasValue) return;
+                if (signalTime.Value > _lastAdvertisement)
                 {
-                    _lastAdvertisement = observedAt;
-                    if ((now - observedAt).TotalSeconds <= ScanSilenceThresholdSeconds)
+                    _lastAdvertisement = signalTime.Value;
+                    if (ElapsedSeconds(_lastAdvertisement) <= ScanSilenceThresholdSeconds)
                         ClearStall();
                 }
-                Upsert(address, name, rssi, "BLE", false, observedAt);
+                Upsert(address, name, rssi, "BLE", null, observedAt, signalTime: signalTime);
                 // 这一包没有电量时不立刻改显示。连续 5 秒都检测不到，再清掉上次电量。
                 cleared = ApplyBattery(address, battery, charge, observedAt);
             }
@@ -679,13 +691,10 @@ namespace UnlockServer.Services
             if (string.IsNullOrEmpty(address)) return;
             NoteWatcherActivity();
 
-            Upsert(address, deviceInfo.Name, -100, type, GetIsPaired(deviceInfo.Properties));
-            // Classic enumeration often includes SignalStrength and omits Bluetooth.LastSeenTime.
-            // Keep that first reading the same way an RSSI-only update is kept.
-            RecordWatcherSignal(address, type, deviceInfo.Properties,
-                classicRssiUpdated: type == "Classic" && deviceInfo.Properties.ContainsKey(SignalStrengthProperty));
             if (deviceInfo.Properties.ContainsKey(IsConnectedProperty))
                 SetWatcherConnection(address, type, GetIsConnected(deviceInfo.Properties));
+            RecordWatcherMetadata(address, deviceInfo.Name, type, deviceInfo.Properties);
+            RecordWatcherSignal(address, type, deviceInfo.Properties, classicRssiUpdated: false);
         }
 
         private void OnWatcherUpdated(DeviceInformation info, DeviceInformationUpdate update, string type)
@@ -701,6 +710,8 @@ namespace UnlockServer.Services
 
             if (addressUpdated || update.Properties.ContainsKey(IsConnectedProperty))
                 SetWatcherConnection(address, type, GetIsConnected(info.Properties));
+            if (addressUpdated || update.Properties.ContainsKey(IsPairedProperty))
+                RecordWatcherMetadata(address, info.Name, type, info.Properties);
 
             // Windows may send the observation time and RSSI in separate updates.
             if (update.Properties.ContainsKey(LastSeenProperty) || update.Properties.ContainsKey(SignalStrengthProperty))
@@ -708,28 +719,47 @@ namespace UnlockServer.Services
                     classicRssiUpdated: type == "Classic" && update.Properties.ContainsKey(SignalStrengthProperty));
         }
 
+        private void RecordWatcherMetadata(string address, string name, string type, IReadOnlyDictionary<string, object> properties)
+        {
+            bool? paired = properties.TryGetValue(IsPairedProperty, out var value) && value is bool state
+                ? (bool?)state : null;
+            Upsert(address, name, -100, type, paired, fromWatcher: true);
+        }
+
         private void RecordWatcherSignal(string address, string type, IReadOnlyDictionary<string, object> properties,
             bool classicRssiUpdated)
         {
             if (!TryGetRssi(properties, out var rssi) || !IsValidRssi(rssi)) return;
 
-            var now = DateTime.Now;
+            var now = DateTime.UtcNow;
             if (classicRssiUpdated)
             {
-                // This event itself reported signal strength. Classic drivers often omit
-                // Bluetooth.LastSeenTime or leave an older cached value beside the new RSSI.
-                Upsert(address, null, rssi, type, false, now);
+                // 这次事件本身带了信号强度。经典驱动常不带 LastSeen，或在新 RSSI 旁边留下更旧的缓存时间。
+                Upsert(address, null, rssi, type, null, now);
                 return;
             }
-
             if (properties.TryGetValue(LastSeenProperty, out var value) && value is DateTimeOffset lastSeen &&
                 lastSeen != DateTimeOffset.MinValue)
             {
                 // Added can replay a cached observation. Keep its original age.
-                var observedAt = lastSeen.LocalDateTime;
+                var observedAt = lastSeen.UtcDateTime;
+                if (_devices.TryGetValue(address, out var previous) &&
+                    observedAt <= previous.LastSeen)
+                    return;
                 if (observedAt <= now)
-                    Upsert(address, null, rssi, type, false, observedAt);
+                    Upsert(address, null, rssi, type, null, observedAt);
             }
+        }
+
+        private static double ElapsedSeconds(long timestamp) => timestamp == NoTimestamp
+            ? double.PositiveInfinity : (Stopwatch.GetTimestamp() - (double)timestamp) / Stopwatch.Frequency;
+
+        private static long? GetSignalTimestamp(DateTime observedUtc, DateTime nowUtc, long received)
+        {
+            if (observedUtc == DateTime.MinValue || observedUtc > nowUtc) return null;
+            // Preserve the sample's original age at receipt, then use only the monotonic clock.
+            var elapsedTicks = (nowUtc - observedUtc).TotalSeconds * Stopwatch.Frequency;
+            return received - (long)Math.Min(elapsedTicks, long.MaxValue / 2.0);
         }
 
         private static bool IsValidRssi(short rssi) => rssi > -127 && rssi < 0;
@@ -792,9 +822,9 @@ namespace UnlockServer.Services
                 bool enumerationStopped =
                     (EffectiveBluetoothType != 2 && WatcherStopped(_classicWatcher)) ||
                     (EffectiveBluetoothType != 1 && WatcherStopped(_leWatcher));
-                if (enumerationStopped && (DateTime.Now - _lastWatcherRestart).TotalSeconds >= RecoveryIntervalSeconds)
+                if (enumerationStopped && ElapsedSeconds(_lastWatcherRestart) >= RecoveryIntervalSeconds)
                 {
-                    _lastWatcherRestart = DateTime.Now;
+                    _lastWatcherRestart = Stopwatch.GetTimestamp();
                     LogHelper.WriteLine("恢复已停止的蓝牙设备枚举");
                     SyncWatchers();
                 }
@@ -804,7 +834,7 @@ namespace UnlockServer.Services
                      ScanSilenceSeconds >= ScanSilenceThresholdSeconds))
                     RestartAdvertisementWatcher("stopped or no advertisements");
                 if (_pinnedAttachGeneration != _scanGeneration &&
-                    (DateTime.Now - _lastPinnedAttach).TotalSeconds >= RecoveryIntervalSeconds &&
+                    ElapsedSeconds(_lastPinnedAttach) >= RecoveryIntervalSeconds &&
                     _pinned.Concat(_autoConnect).Any(address =>
                         !_heldLe.ContainsKey(address) && !_heldClassic.ContainsKey(address)))
                     AttachPinnedDevices();
@@ -843,7 +873,7 @@ namespace UnlockServer.Services
             }
 
             _pinnedAttachGeneration = generation;
-            _lastPinnedAttach = DateTime.Now;
+            _lastPinnedAttach = Stopwatch.GetTimestamp();
             Task.Run(async () =>
             {
                 try
@@ -1028,42 +1058,72 @@ namespace UnlockServer.Services
             RefreshConnectionState(address);
         }
 
-        private void Upsert(string address, string name, short rssi, string type, bool isPaired, DateTime observedAt = default)
+        private static void UpdatePairing(BluetoothDeviceModel device, string type, bool? paired, bool fromWatcher)
+        {
+            // An asynchronous paired-device enumeration may return after a newer watcher update.
+            if (!paired.HasValue) return;
+            if (type == "Classic")
+            {
+                if (fromWatcher || !device.ClassicPairing.HasValue)
+                    device.ClassicPairing = paired;
+            }
+            else if (fromWatcher || !device.BlePairing.HasValue)
+            {
+                device.BlePairing = paired;
+            }
+            device.IsPaired = device.ClassicPairing == true || device.BlePairing == true;
+        }
+
+        private void Upsert(string address, string name, short rssi, string type, bool? paired,
+            DateTime observedAt = default, bool fromWatcher = false, long? signalTime = null)
         {
             var isNew = !_devices.ContainsKey(address);
             var isConnected = IsConnected(address);
-            var device = _devices.AddOrUpdate(address,
-                new BluetoothDeviceModel
-                {
-                    Name = name ?? "",
-                    Address = address,
-                    Rssi = rssi,
-                    Type = type,
-                    IsPaired = isPaired,
-                    IsConnected = isConnected,
-                    LastSeen = observedAt
-                },
+            var timestamp = Stopwatch.GetTimestamp();
+            signalTime = signalTime ?? GetSignalTimestamp(observedAt, DateTime.UtcNow, timestamp);
+            var discovered = new BluetoothDeviceModel
+            {
+                Name = name ?? "",
+                Address = address,
+                Rssi = rssi,
+                Type = type,
+                IsConnected = isConnected,
+                LastSeen = signalTime.HasValue ? observedAt : DateTime.MinValue,
+                SignalTimestamp = signalTime,
+                MetadataTimestamp = timestamp
+            };
+            UpdatePairing(discovered, type, paired, fromWatcher);
+            var device = _devices.AddOrUpdate(address, discovered,
                 (_, previous) =>
                 {
                     var existing = previous.Copy();
                     if (!string.IsNullOrEmpty(name))
                         existing.Name = name;
-                    if (isPaired)
-                        existing.IsPaired = true;
-                    if (observedAt > existing.LastSeen)
+                    UpdatePairing(existing, type, paired, fromWatcher);
+                    if (signalTime.HasValue && observedAt != existing.LastSeen &&
+                        (!existing.SignalTimestamp.HasValue || signalTime.Value > existing.SignalTimestamp.Value))
                     {
                         existing.Rssi = rssi;
                         existing.LastSeen = observedAt;
+                        existing.SignalTimestamp = signalTime;
                         existing.Type = type;
                     }
                     else if (existing.LastSeen == DateTime.MinValue)
                         existing.Type = type;
                     existing.IsConnected = isConnected;
+                    existing.MetadataTimestamp = timestamp;
                     return existing;
                 });
 
             if (isNew)
-                LogHelper.WriteLine($"发现设备: {device.DisplayName} [{address}] {rssi}dBm {(isPaired ? "(已配对)" : "")}");
+            {
+                DeviceDiscovered?.Invoke(this, device);
+                LogHelper.WriteLine($"发现设备: {device.DisplayName} [{address}] {rssi}dBm {(device.IsPaired ? "(已配对)" : "")}");
+            }
+            else if (signalTime.HasValue && device.SignalTimestamp == signalTime)
+            {
+                DeviceUpdated?.Invoke(this, device);
+            }
         }
 
         private bool ApplyBattery(string address, int? batteryPercent, int chargeState, DateTime observedAt)
@@ -1217,14 +1277,13 @@ namespace UnlockServer.Services
         private void CleanupTimer_Elapsed(object sender, System.Timers.ElapsedEventArgs e)
         {
             if (!IsScanning) return;
-            var now = DateTime.Now;
+            var cutoff = Stopwatch.GetTimestamp() - DeviceTimeoutSeconds * Stopwatch.Frequency;
             var timeoutDevices = _devices
                 .Where(kv =>
                     !kv.Value.IsPaired &&
                     !kv.Value.IsConnected &&
                     !IsPinned(kv.Key) &&
-                    kv.Value.LastSeen != DateTime.MinValue &&
-                    (now - kv.Value.LastSeen).TotalSeconds > DeviceTimeoutSeconds)
+                    (kv.Value.SignalTimestamp ?? kv.Value.MetadataTimestamp) < cutoff)
                 .ToList();
 
             foreach (var entry in timeoutDevices)
@@ -1326,11 +1385,6 @@ namespace UnlockServer.Services
             {
                 return false;
             }
-        }
-
-        private static bool GetIsPaired(IReadOnlyDictionary<string, object> props)
-        {
-            return GetBool(props, IsPairedProperty);
         }
 
         private static bool GetIsConnected(IReadOnlyDictionary<string, object> props)

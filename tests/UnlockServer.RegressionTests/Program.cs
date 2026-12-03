@@ -1,7 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using UnlockServer;
@@ -20,10 +22,18 @@ class Program
     static void Call(object obj, string name) => obj.GetType().GetMethod(name, Private).Invoke(obj, null);
     static void Assert(bool ok, string message) { if (!ok) throw new Exception(message); }
     static void Tick(UnlockManager manager) => Call(manager, "Tick");
-    static void Expire(UnlockManager manager) => Set(manager, "_pendingUntil", DateTime.Now.AddSeconds(-1));
+    static void Expire(UnlockManager manager)
+    {
+        Set(manager, "_completedToastVersion", Get(manager, "_pendingVersion"));
+        Set(manager, "_pendingUntil", SecondsAgo(1));
+    }
+    static void FinishUnlock(UnlockManager manager) =>
+        Assert(((Task)Get(manager, "_unlockWorker")).Wait(3000), "unlock worker did not finish");
+    static long SecondsAgo(int seconds) => Stopwatch.GetTimestamp() - seconds * Stopwatch.Frequency;
     static void Reset()
     {
         Application.Current.Dispatcher.Drain();
+        Application.Current.Dispatcher.HasAccess = true;
         BluetoothService.Shared.Devices.Clear();
         BluetoothService.Shared.Stall = false;
         BluetoothService.Shared.Users = 0;
@@ -32,21 +42,28 @@ class Program
         BluetoothService.Shared.AutoConnectAddresses.Clear();
         BluetoothService.Shared.Connected.Clear();
         BluetoothService.Shared.Connecting.Clear();
-        WanClient.Locks = 0;
+        WanClient.Locks = WanClient.Unlocks = 0;
+        WanClient.RemoteUnlock = null;
+        WanClient.LockRequest = null;
+        WanClient.SessionLocked = false;
         ToastService.Last = null;
         LocalUnlock.ClickUnlock = LocalUnlock.Available = false;
         LocalUnlock.UnlockResult = true;
         LocalUnlock.Requests = 0;
+        LocalUnlock.LocalRequest = null;
         LocalUnlock.Hint = null;
+        LocalUnlock.ClickId = Guid.NewGuid();
+        LocalUnlock.HintClickId = null;
         LocalUnlock.RequestedSession = LocalUnlock.HintSession = null;
     }
-    static UnlockManager Manager()
+    static UnlockManager Manager(Func<long> clock = null)
     {
-        var manager = new UnlockManager { isautolock = true, lockOnlyWhenIdle = false, actionWarnSeconds = 10,
+        clock = clock ?? Stopwatch.GetTimestamp;
+        var manager = new UnlockManager(clock) { isautolock = true, lockOnlyWhenIdle = false, actionWarnSeconds = 10,
             sessionSwitchClass = new SessionSwitchClass(), manuallock = false };
         manager.SetBoundDevices(new[] { new BoundDevice { Address = Address } });
         Set(manager, "_bluetooth", BluetoothService.Shared);
-        Set(manager, "_deviceLeftTime", (DateTime?)DateTime.Now.AddMinutes(-4));
+        Set(manager, "_deviceLeftTime", clock() - 240 * Stopwatch.Frequency);
         return manager;
     }
     static void Nearby()
@@ -68,17 +85,260 @@ class Program
 
     static void Main()
     {
+        Test("automatic lock waits for the desktop warning through a UI stall", () =>
+        {
+            long now = Stopwatch.GetTimestamp();
+            var manager = Manager(() => now);
+            Tick(manager);
+            Assert(Get(manager, "_pending").ToString() == "Lock" && WanClient.Locks == 0,
+                "automatic lock did not start a countdown");
+            now += 60 * Stopwatch.Frequency;
+            Tick(manager);
+            Assert(WanClient.Locks == 0 && ToastService.Last == null, "a queued warning was skipped");
+            Application.Current.Dispatcher.Drain();
+            Assert(ToastService.Last != null, "the queued warning was not shown after the UI resumed");
+            now += 60 * Stopwatch.Frequency;
+            Tick(manager);
+            Assert(WanClient.Locks == 0, "a visible warning was skipped while its timer was stalled");
+            ToastService.Last.Timeout();
+            Assert(WanClient.Locks == 0, "warning completion must not lock on the UI thread");
+            Tick(manager);
+            Assert(WanClient.Locks == 1, "automatic lock did not execute after the warning completed");
+        });
+        Test("lock-screen unlock keeps its monotonic deadline without a desktop warning", () =>
+        {
+            long now = Stopwatch.GetTimestamp();
+            var manager = Manager(() => now);
+            manager.isautounlock = true;
+            manager.sessionSwitchClass.IsLocked = true;
+            LocalUnlock.Available = true;
+            Nearby();
+            Set(manager, "_deviceEnteredTime", now - 30 * Stopwatch.Frequency);
+            Tick(manager);
+            Assert(Get(manager, "_pending").ToString() == "Unlock" && ToastService.Last == null,
+                "lock-screen countdown must not rely on a desktop warning");
+            now += 10 * Stopwatch.Frequency - 1;
+            Tick(manager);
+            Assert(LocalUnlock.Requests == 0, "unlock started before the lock-screen countdown finished");
+            now++;
+            Tick(manager);
+            FinishUnlock(manager);
+            Assert(LocalUnlock.Requests == 1, "unlock did not run when the lock-screen countdown finished");
+        });
+        Test("a stalled remote unlock leaves monitoring and Stop responsive", () =>
+        {
+            var manager = Manager();
+            manager.isautounlock = true;
+            manager.useLocalUnlock = false;
+            manager.actionWarnSeconds = 0;
+            manager.sessionSwitchClass.IsLocked = true;
+            Nearby();
+            Set(manager, "_deviceEnteredTime", SecondsAgo(60));
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            using var finished = new ManualResetEventSlim();
+            CancellationToken observed = default;
+            WanClient.RemoteUnlock = token =>
+            {
+                observed = token;
+                entered.Set();
+                release.Wait();
+                finished.Set();
+                return false;
+            };
+
+            var firstPoll = Task.Run(() => Tick(manager));
+            try
+            {
+                Assert(entered.Wait(2000) && firstPoll.Wait(1000), "monitor held its lock during remote I/O");
+                int statusUpdates = 0;
+                manager.UpdategRssi = (_, _) => statusUpdates++;
+                Tick(manager);
+                Assert(statusUpdates == 1 && WanClient.Unlocks == 1, "monitor did not report status or issued a duplicate request");
+                Assert(Task.Run(manager.Stop).Wait(1000), "Stop waited for the remote service");
+                Assert(observed.IsCancellationRequested &&
+                    Get(manager, "_unlockRequestCancellation") == null, "Stop did not detach and cancel the remote request");
+            }
+            finally
+            {
+                release.Set();
+                firstPoll.GetAwaiter().GetResult();
+            }
+            Assert(finished.Wait(1000), "synthetic remote call did not finish");
+            FinishUnlock(manager);
+        });
+        Test("a stalled local request leaves monitoring and Stop responsive", () =>
+        {
+            var manager = Manager();
+            Nearby();
+            LocalUnlock.Available = LocalUnlock.ClickUnlock = true;
+            var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            LocalUnlock.LocalRequest = (_, token) =>
+            {
+                entered.TrySetResult(token);
+                release.Task.GetAwaiter().GetResult();
+                return false;
+            };
+            var firstPoll = Task.Run(() => Tick(manager));
+            try
+            {
+                Assert(entered.Task.Wait(2000) && firstPoll.Wait(1000), "monitor held its lock during local I/O");
+                int updates = 0;
+                manager.UpdategRssi = (_, _) => updates++;
+                Tick(manager);
+                Assert(updates == 1, "monitor did not keep updating presence");
+                Assert(Task.Run(manager.Stop).Wait(1000), "Stop waited for the lock-screen component");
+                Assert(entered.Task.Result.IsCancellationRequested, "Stop did not cancel the local request");
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                firstPoll.GetAwaiter().GetResult();
+            }
+            FinishUnlock(manager);
+            Assert(LocalUnlock.Hint == null, "a cancelled local result changed lock-screen feedback");
+        });
+        Test("exit waits for the cancelled worker to withdraw its local request", () =>
+        {
+            WithChannels((console, _) =>
+            {
+                var manager = Manager();
+                Nearby();
+                LocalUnlock.Available = LocalUnlock.ClickUnlock = true;
+                var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var request = console.PathFor("req");
+                LocalUnlock.LocalRequest = (_, token) => console.Request(() => entered.TrySetResult(true),
+                    _ => release.Task.GetAwaiter().GetResult(), cancellation: token);
+
+                Tick(manager);
+                Task shutdown = null;
+                try
+                {
+                    Assert(entered.Task.Wait(2000) && File.Exists(request), "the temporary request was not published");
+                    shutdown = manager.StopAndDrainAsync();
+                    Assert(!shutdown.IsCompleted, "exit finished before the worker could withdraw its request");
+                }
+                finally { release.TrySetResult(true); }
+                Assert(shutdown.Wait(3000) && !File.Exists(request), "exit finished with a live temporary request");
+            });
+        });
+        Test("unlock test fails when Windows accepts the lock request but never locks", () =>
+        {
+            var manager = Manager();
+            LocalUnlock.Available = true;
+            var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.UnlockTestFinished = ok => result.TrySetResult(ok);
+            Assert(manager.BeginUnlockTest(1, out _), "unlock test failed to start");
+            Assert(result.Task.Wait(7000) && !result.Task.Result && WanClient.Locks == 1 && LocalUnlock.Requests == 0,
+                "unlock test proceeded without a confirmed lock");
+        });
+        Test("unlock test verifies the transition from locked to unlocked", () =>
+        {
+            var manager = Manager();
+            LocalUnlock.Available = true;
+            WanClient.LockRequest = () => { WanClient.SessionLocked = true; return true; };
+            LocalUnlock.LocalRequest = (_, _) => { WanClient.SessionLocked = false; return true; };
+            var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.UnlockTestFinished = ok => result.TrySetResult(ok);
+            Assert(manager.BeginUnlockTest(1, out _), "unlock test failed to start");
+            Assert(result.Task.Wait(4000) && result.Task.Result && LocalUnlock.Requests == 1,
+                "unlock test did not confirm a real state transition in the simulated session");
+        });
+        Test("a remote-only unlock test dismisses any previous automatic countdown", () =>
+        {
+            var manager = Manager();
+            Tick(manager);
+            Application.Current.Dispatcher.Drain();
+            var warning = ToastService.Last;
+            Assert(warning != null && !warning.Dismissed, "no pending automatic countdown to dismiss");
+
+            WanClient.LockRequest = () => { WanClient.SessionLocked = true; return true; };
+            WanClient.RemoteUnlock = _ => { WanClient.SessionLocked = false; return true; };
+            var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.UnlockTestFinished = ok => result.TrySetResult(ok);
+            Assert(manager.BeginUnlockTest(1, out _), "remote-only test failed to start");
+            Application.Current.Dispatcher.Drain();
+            Assert(warning.Dismissed, "the previous automatic countdown survived the test");
+            Assert(result.Task.Wait(4000) && result.Task.Result && LocalUnlock.Requests == 0 && WanClient.Unlocks == 1,
+                "the remote-only test did not verify the simulated session transition");
+        });
+        Test("exit cancels an unlock test before it can send a request", () =>
+        {
+            var manager = Manager();
+            LocalUnlock.Available = true;
+            var locked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            WanClient.LockRequest = () => { WanClient.SessionLocked = true; locked.TrySetResult(true); return true; };
+            bool completed = false;
+            manager.UnlockTestFinished = _ => completed = true;
+            Assert(manager.BeginUnlockTest(5, out _) && locked.Task.Wait(2000), "the simulated lock did not complete");
+            Assert(manager.StopAndDrainAsync().Wait(2000) && LocalUnlock.Requests == 0 && !completed,
+                "an unlock test kept running after exit");
+        });
+        Test("a queued unlock test result cannot outlive a stop or a newer test", () =>
+        {
+            var manager = Manager();
+            var dispatcher = Application.Current.Dispatcher;
+            dispatcher.HasAccess = false;
+            WanClient.LockRequest = () => false;
+            int staleResults = 0;
+            manager.UnlockTestFinished = _ => staleResults++;
+            Assert(manager.BeginUnlockTest(1, out _), "test did not start before stop");
+            Assert(((Task)Get(manager, "_unlockTestWorker")).Wait(2000), "test did not queue its result before stop");
+            manager.Stop();
+            dispatcher.Drain();
+            Assert(staleResults == 0, "a queued test result was delivered after stop");
+
+            Assert(manager.BeginUnlockTest(1, out _), "first test did not start");
+            Assert(((Task)Get(manager, "_unlockTestWorker")).Wait(2000), "first test did not queue its result");
+            int currentResults = 0;
+            manager.UnlockTestFinished = _ => currentResults++;
+            Assert(manager.BeginUnlockTest(1, out _), "second test did not start");
+            Assert(((Task)Get(manager, "_unlockTestWorker")).Wait(2000), "second test did not queue its result");
+            dispatcher.Drain();
+            Assert(staleResults == 0 && currentResults == 1, "the dispatcher did not keep only the current test result");
+        });
+        Test("a new console click waits for cancellation of its predecessor", () =>
+        {
+            var manager = Manager();
+            Nearby();
+            LocalUnlock.Available = LocalUnlock.ClickUnlock = true;
+            var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            LocalUnlock.LocalRequest = (_, token) =>
+            {
+                if (LocalUnlock.Requests > 1) return false;
+                entered.TrySetResult(token);
+                release.Task.GetAwaiter().GetResult();
+                return true;
+            };
+            Tick(manager);
+            var current = Guid.NewGuid();
+            try
+            {
+                Assert(entered.Task.Wait(2000), "first console request did not start");
+                LocalUnlock.ClickId = current;
+                LocalUnlock.ClickUnlock = true;
+                Tick(manager);
+                Assert(entered.Task.Result.IsCancellationRequested && LocalUnlock.Requests == 1,
+                    "the newer click started before the cancelled request released its session channel");
+            }
+            finally { release.TrySetResult(true); }
+            FinishUnlock(manager);
+            Assert(LocalUnlock.Requests == 2 && LocalUnlock.Hint == "fail" && LocalUnlock.HintClickId == current,
+                "the newer click did not receive its own result");
+        });
         Test("manual unlock grace expires with no Bluetooth return", () =>
         {
             var manager = Manager();
-            Set(manager, "_lastSoftwareLockTime", DateTime.Now);
+            Set(manager, "_lastSoftwareLockTime", Stopwatch.GetTimestamp());
             Call(manager, "HandleUserUnlockAfterSoftwareLock");
             Tick(manager);
             Assert(Get(manager, "_pending").ToString() == "None", "must suppress lock during grace");
-            Set(manager, "_suppressLockUntil", DateTime.Now.AddSeconds(-1));
+            Set(manager, "_suppressLockUntil", SecondsAgo(1));
             Tick(manager); Application.Current.Dispatcher.Drain();
             Assert(ToastService.Last != null, "must show countdown after grace");
-            Expire(manager);
             ToastService.Last.Timeout();
             Assert(WanClient.Locks == 0, "UI timeout must not execute OS actions");
             var uiThread = Environment.CurrentManagedThreadId;
@@ -89,7 +349,8 @@ class Program
         });
         Test("device returns at deadline cancels locking", () =>
         {
-            var manager = Manager(); Tick(manager); Expire(manager); Nearby(); Tick(manager);
+            var manager = Manager(); Tick(manager); Application.Current.Dispatcher.Drain();
+            ToastService.Last.Timeout(); Nearby(); Tick(manager);
             Assert(WanClient.Locks == 0 && Get(manager, "_pending").ToString() == "None", "revalidate presence before locking");
         });
         Test("cancel countdown needs no manager lock on UI", () =>
@@ -106,7 +367,7 @@ class Program
                 release.Set(); worker.Wait(); cancel.Wait();
                 Assert(completed, "cancel callback blocked on monitor lock");
             }
-            Expire(manager); Tick(manager);
+            ToastService.Last.Timeout(); Tick(manager);
             Assert(WanClient.Locks == 0, "cancel must win over expired countdown");
         });
         Test("stale countdown cannot cancel a newer countdown", () =>
@@ -114,15 +375,18 @@ class Program
             var manager = Manager(); Tick(manager); Application.Current.Dispatcher.Drain();
             var old = ToastService.Last; Nearby(); Tick(manager);
             BluetoothService.Shared.Devices.Clear();
-            Set(manager, "_deviceLeftTime", (DateTime?)DateTime.Now.AddMinutes(-1));
-            Tick(manager); Application.Current.Dispatcher.Drain(); old.Cancel(); Expire(manager); Tick(manager);
+            Set(manager, "_deviceLeftTime", SecondsAgo(60));
+            Tick(manager); Application.Current.Dispatcher.Drain(); old.Cancel(); old.Timeout(); Tick(manager);
+            Assert(WanClient.Locks == 0, "stale completion executed the new warning");
+            ToastService.Last.Timeout(); Tick(manager);
             Assert(WanClient.Locks == 1, "old cancellation affected new request");
         });
         Test("silence grace ends and departure can lock", () =>
         {
             var manager = Manager(); BluetoothService.Shared.Stall = true; Tick(manager);
             Assert(Get(manager, "_pending").ToString() == "None", "must hold during bounded recovery");
-            BluetoothService.Shared.Stall = false; Tick(manager); Expire(manager); Tick(manager);
+            BluetoothService.Shared.Stall = false; Tick(manager); Application.Current.Dispatcher.Drain();
+            ToastService.Last.Timeout(); Tick(manager);
             Assert(WanClient.Locks == 1, "silence must not suppress lock forever");
         });
         Test("locked session cannot unlock from stale RSSI", () =>
@@ -130,7 +394,7 @@ class Program
             var manager = Manager(); manager.isautounlock = true; manager.sessionSwitchClass.IsLocked = true;
             Nearby(); Tick(manager);
             BluetoothService.Shared.Devices[0].LastSeen = DateTime.Now.AddMinutes(-1);
-            Set(manager, "_deviceEnteredTime", (DateTime?)DateTime.Now.AddMinutes(-1));
+            Set(manager, "_deviceEnteredTime", SecondsAgo(60));
             BluetoothService.Shared.Stall = true; LocalUnlock.ClickUnlock = true; Tick(manager);
             Assert(LocalUnlock.Requests == 0, "stale RSSI authorized click unlock");
         });
@@ -185,6 +449,7 @@ class Program
             BluetoothService.Shared.Stall = true;
             LocalUnlock.Available = LocalUnlock.ClickUnlock = true;
             Tick(manager);
+            FinishUnlock(manager);
             Assert(summaryNearby && deviceNearby && summary.Contains("在附近") && LocalUnlock.Requests == 1,
                 "scan recovery masked a fresh observation");
 
@@ -208,6 +473,7 @@ class Program
             manager.sessionSwitchClass.IsLocked = false;
             LocalUnlock.Available = LocalUnlock.ClickUnlock = true;
             Tick(manager);
+            FinishUnlock(manager);
             Assert(LocalUnlock.Requests == 1 && LocalUnlock.RequestedSession == LocalUnlock.ClickSession,
                 "remote unlocked state swallowed console click or wrong target");
         });
@@ -219,13 +485,31 @@ class Program
             Assert(LocalUnlock.Requests == 0 && LocalUnlock.Hint == "away" &&
                 LocalUnlock.HintSession == LocalUnlock.ClickSession, "stale Bluetooth authorized console unlock");
         });
+        Test("unsuccessful console click dismisses the automatic unlock countdown immediately", () =>
+        {
+            var manager = Manager();
+            manager.isautounlock = true;
+            manager.sessionSwitchClass.IsLocked = true;
+            Nearby();
+            Set(manager, "_deviceEnteredTime", SecondsAgo(60));
+            Tick(manager);
+            Assert(Get(manager, "_pending").ToString() == "Unlock", "setup did not start an automatic unlock countdown");
+
+            BluetoothService.Shared.Devices.Clear();
+            LocalUnlock.Available = LocalUnlock.ClickUnlock = true;
+            Tick(manager);
+            Assert(Get(manager, "_pending").ToString() == "None" && LocalUnlock.Hint == "away" &&
+                LocalUnlock.Requests == 0, "a failed click left the countdown active or submitted a request");
+        });
         Test("console failure is returned to its session without remote fallback", () =>
         {
             var manager = Manager(); Nearby();
             LocalUnlock.Available = LocalUnlock.ClickUnlock = true; LocalUnlock.UnlockResult = false;
             Tick(manager);
-            Assert(LocalUnlock.Hint == "fail" && LocalUnlock.HintSession == LocalUnlock.ClickSession,
-                "failed console request was hidden");
+            FinishUnlock(manager);
+            Assert(LocalUnlock.Hint == "fail" && LocalUnlock.HintSession == LocalUnlock.ClickSession &&
+                LocalUnlock.HintClickId == LocalUnlock.ClickId && WanClient.Unlocks == 0,
+                "failed console request was hidden or sent to remote service");
             Tick(manager);
             Assert(LocalUnlock.Hint == "fail", "fresh RSSI erased failure feedback");
         });
@@ -234,6 +518,7 @@ class Program
             var manager = Manager(); Nearby(); manager.sessionSwitchClass.IsLocked = true;
             Set(manager, "isunlockfail", true);
             LocalUnlock.Available = LocalUnlock.ClickUnlock = true; Tick(manager);
+            FinishUnlock(manager);
             Assert(LocalUnlock.Requests == 1, "automatic retry cooldown swallowed user click");
         });
         Test("no bound device returns feedback rather than waiting forever", () =>
@@ -290,14 +575,44 @@ class Program
             {
                 var now = DateTime.UtcNow;
                 File.WriteAllText(remote.PathFor("now"), now.Ticks.ToString());
-                Assert(!console.ConsumeClick(now) && File.Exists(remote.PathFor("now")), "stole remote session click");
+                Assert(!console.ConsumeClick(out _, now) && File.Exists(remote.PathFor("now")), "stole remote session click");
                 File.WriteAllText(console.PathFor("now"), now.Ticks.ToString());
-                Assert(console.ConsumeClick(now) && !console.ConsumeClick(now), "click not consumed once");
+                Assert(console.ConsumeClick(out var legacy, now) && legacy == Guid.Empty, "legacy click was not accepted");
+                var current = Guid.NewGuid();
+                File.WriteAllText(console.PathFor("now"), $"{now.Ticks}|{current:B}");
+                Assert(console.ConsumeClick(out var click, now) && click == current &&
+                    !console.ConsumeClick(out _, now), "tagged click not consumed once");
                 foreach (var value in new[] { "garbage", "-1", long.MaxValue.ToString(), now.AddSeconds(-21).Ticks.ToString() })
                 {
                     File.WriteAllText(console.PathFor("now"), value);
-                    Assert(!console.ConsumeClick(now), "accepted expired/future/invalid click");
+                    Assert(!console.ConsumeClick(out _, now), "accepted expired/future/invalid click");
                 }
+                File.WriteAllText(console.PathFor("now"), $"{now.Ticks}|bad-id");
+                Assert(!console.ConsumeClick(out _, now), "accepted an invalid click identifier");
+            });
+        });
+        Test("only the active click can publish lock-screen feedback", () =>
+        {
+            WithChannels((console, remote) =>
+            {
+                var previous = Guid.NewGuid();
+                var current = Guid.NewGuid();
+                var hint = console.PathFor("hint");
+                var pending = $"waiting|5000|{current:B}";
+                File.WriteAllText(hint, pending);
+                Assert(!console.WriteClickHint(previous, "fail") && !console.WriteClickHint(Guid.Empty, "away") &&
+                    File.ReadAllText(hint) == pending, "old click overwrote the retry");
+                Assert(!console.ClearFinishedClickHint() && File.ReadAllText(hint) == pending,
+                    "automatic countdown or delayed session lock erased a pending click");
+                Assert(!remote.WriteClickHint(current, "fail"), "feedback escaped its session");
+                Assert(console.WriteClickHint(current, "away") && File.ReadAllText(hint) == "away",
+                    "active click could not publish feedback");
+                Assert(!console.WriteClickHint(current, "fail"), "a second completion rewrote the active click");
+                Assert(console.ClearFinishedClickHint() && File.ReadAllText(hint) == "",
+                    "completed feedback could not be cleared");
+                File.WriteAllText(hint, "waiting|1000");
+                Assert(console.WriteClickHint(Guid.Empty, "fail") && File.ReadAllText(hint) == "fail",
+                    "legacy waiting state did not accept legacy feedback");
             });
         });
         Test("request waits for target authentication result, not remote unlocked state", () =>
@@ -327,10 +642,41 @@ class Program
                     bool competing = Task.Run(() => console.Request(() => { }, __ => { }, 1)).GetAwaiter().GetResult();
                     Assert(!competing && File.ReadAllText(console.PathFor("req")) == token,
                         "concurrent request replaced in-flight token");
+                    bool remoteStarted = false;
+                    remote.Request(() => remoteStarted = true, __ => { }, 1);
+                    Assert(remoteStarted, "an in-flight request blocked a separate session");
                     File.WriteAllText(console.PathFor("result"), token + "|ok");
                 }, 1);
                 Assert(ok, "original request lost its response");
             });
+        });
+        Test("a cancelled session request is withdrawn and releases its lease", () =>
+        {
+            WithChannels((console, _) =>
+            {
+                using var cancellation = new CancellationTokenSource();
+                var path = console.PathFor("req");
+                bool ok = console.Request(() =>
+                {
+                    Assert(File.Exists(path), "the temporary request was not published");
+                    cancellation.Cancel();
+                }, cancellation: cancellation.Token);
+                Assert(!ok && !File.Exists(path), "cancellation left a live request");
+
+                Assert(console.Request(() => { }, _ =>
+                    File.WriteAllText(console.PathFor("result"), File.ReadAllText(path) + "|ok"), 1),
+                    "cancellation left the session locked against a retry");
+            });
+        });
+        Test("remote unlock JSON preserves domain names and quoted passwords", () =>
+        {
+            const string username = @"WORKGROUP\示例";
+            const string password = "test\"value\\sample";
+            using var request = JsonDocument.Parse(RemoteUnlockPayload.Serialize(username, password));
+            var fields = request.RootElement;
+            Assert(fields.GetProperty("oriMac").GetString() == "" &&
+                fields.GetProperty("username").GetString() == username &&
+                fields.GetProperty("passwd").GetString() == password, "remote request fields did not round trip");
         });
         Test("missing response, request deletion and authentication failure are not success", () =>
         {

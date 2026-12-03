@@ -8,6 +8,7 @@ using System.Windows.Forms;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using UnlockServer;
 using UnlockServer.Models;
 using UnlockServer.ViewModels;
 using Application = System.Windows.Application;
@@ -29,13 +30,16 @@ namespace UnlockServer.Views
         private readonly List<ToolStripMenuItem> _trayStatusItems = new List<ToolStripMenuItem>();
         private ToolStripSeparator _trayStatusSeparator;
         private bool _isExiting;
+        private bool _readyToClose;
         private bool _trayTipShown;
 
-        public MainWindow()
+        public MainWindow(AppSettings settings)
         {
             InitializeComponent();
 
-            _viewModel = new MainViewModel();
+            WanClient.reloadConfig();
+
+            _viewModel = new MainViewModel(settings);
             DataContext = _viewModel;
 
             // 订阅 ViewModel 事件
@@ -336,6 +340,7 @@ namespace UnlockServer.Views
 
         private void ShowMainWindow()
         {
+            if (_isExiting) return;
             Show();
             WindowState = WindowState.Normal;
             Activate();
@@ -345,23 +350,31 @@ namespace UnlockServer.Views
 
         private void Window_Closing(object sender, CancelEventArgs e)
         {
-            if (_isExiting)
-            {
-                // 真正退出
-                _viewModel.Cleanup();
-                DisposeTray();
-            }
-            else
-            {
-                e.Cancel = true;
-                HideToTray();
-            }
+            if (_readyToClose) return;
+            e.Cancel = true;
+            if (!_isExiting) HideToTray();
         }
 
-        private void ExitApplication()
+        private async void ExitApplication()
         {
+            if (_isExiting) return;
             _isExiting = true;
-            _viewModel.Cleanup();
+            IsEnabled = false;
+            _notifyIcon.Visible = false;
+            try
+            {
+                await _viewModel.CleanupAsync();
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"退出前清理解锁请求失败: {ex.Message}");
+                _isExiting = false;
+                IsEnabled = true;
+                _notifyIcon.Visible = true;
+                MessageDialog.ShowError("未能完成解锁请求清理，请重试退出。");
+                return;
+            }
+            _readyToClose = true;
             DisposeTray();
             Application.Current.Shutdown();
         }

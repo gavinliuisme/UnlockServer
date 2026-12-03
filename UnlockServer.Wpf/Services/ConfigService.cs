@@ -21,58 +21,69 @@ namespace UnlockServer.Services
         /// </summary>
         public AppSettings LoadSettings()
         {
-            var settings = new AppSettings();
-
             try
             {
-                settings.Username = OperateIniFile.ReadSafeString("setting", "us", "");
-                settings.Password = OperateIniFile.ReadSafeString("setting", "pd", "");
-
-                int.TryParse(OperateIniFile.ReadIni("setting", "rssi", "-70"), out int rssi);
-                settings.RssiThreshold = rssi;
-
-                settings.DeviceAddress = OperateIniFile.ReadSafeString("setting", "address", "");
-                settings.BluetoothType = OperateIniFile.ReadIniInt("setting", "type", 1);
-
-                settings.AutoLock = OperateIniFile.ReadIniInt("setting", "autolock", 1) == 1;
-                settings.AutoUnlock = OperateIniFile.ReadIniInt("setting", "autounlock", 1) == 1;
-                settings.ManualLock = OperateIniFile.ReadIniInt("setting", "manuallock", 1) == 1;
-                settings.ManualUnlock = OperateIniFile.ReadIniInt("setting", "manualunlock", 0) == 1;
-                settings.LockWhenSeen = OperateIniFile.ReadIniInt("setting", "lockwhenseen", 0) == 1;
-
-                // 读取延迟设置
-                settings.LockDelay = OperateIniFile.ReadIniInt("setting", "lockdelay", 15);
-                settings.UnlockDelay = OperateIniFile.ReadIniInt("setting", "unlockdelay", 3);
-                settings.ActionWarnSeconds = OperateIniFile.ReadIniInt("setting", "actionwarn", 10);
-                settings.LockOnlyWhenIdle = OperateIniFile.ReadIniInt("setting", "lockonlyidle", 1) == 1;
-                settings.IdleLockSeconds = OperateIniFile.ReadIniInt("setting", "idlelock", 30);
-                settings.HysteresisDb = OperateIniFile.ReadIniInt("setting", "hysteresis", 8);
-                settings.PresenceTimeout = OperateIniFile.ReadIniInt("setting", "presencetimeout", 8);
-                settings.RequireAllDevices = OperateIniFile.ReadIniInt("setting", "requireall", 0) == 1;
-                settings.LowBatteryNotify = OperateIniFile.ReadIniInt("setting", "lowbattery", 0) == 1;
-                settings.LowBatteryPercent = LowBatteryAlert.NormalizeThreshold(
-                    OperateIniFile.ReadIniInt("setting", "lowbatterypercent", 20));
-
-                settings.Devices = LoadDevices();
-                if (settings.Devices.Count == 0 && !string.IsNullOrWhiteSpace(settings.DeviceAddress))
-                {
-                    settings.Devices.Add(new BoundDevice
-                    {
-                        Name = ExtractName(settings.DeviceAddress),
-                        Address = ExtractAddress(settings.DeviceAddress),
-                        BluetoothType = settings.BluetoothType,
-                        Enabled = true
-                    });
-                }
-
-                settings.AutoStart = AutoStartHelper.IsExists();
+                var settings = LoadConfiguration(DevicesPath);
+                settings.AutoStart = AutoStartHelper.GetStatus() == AutoStartStatus.Current;
+                return settings;
             }
             catch (Exception ex)
             {
                 LogHelper.WriteLine($"加载配置失败: {ex.Message}");
+                throw;
             }
+        }
 
+        private static AppSettings LoadConfiguration(string devicesPath)
+        {
+            var settings = new AppSettings();
+            var files = new ConfigurationFiles(OperateIniFile.IniFileName, devicesPath);
+            using (var lease = files.Open(readOnlyAllowed: true))
+            {
+                if (lease != null) files.Recover();
+                using (OpenExistingFile(OperateIniFile.IniFileName))
+                    ReadSettings(settings, devicesPath);
+            }
             return settings;
+        }
+
+        private static void ReadSettings(AppSettings settings, string devicesPath)
+        {
+            settings.ServerIp = OperateIniFile.ReadSafeString("setting", "ip", "127.0.0.1");
+
+            int.TryParse(OperateIniFile.ReadSafeString("setting", "pt", "2084"), out int port);
+            settings.ServerPort = port > 0 ? port : 2084;
+
+            settings.Username = OperateIniFile.ReadSafeString("setting", "us", "");
+            settings.Password = OperateIniFile.ReadSafeString("setting", "pd", "");
+
+            int.TryParse(OperateIniFile.ReadIni("setting", "rssi", "-70"), out int rssi);
+            settings.RssiThreshold = rssi;
+
+            settings.DeviceAddress = OperateIniFile.ReadSafeString("setting", "address", "");
+            settings.BluetoothType = OperateIniFile.ReadIniInt("setting", "type", 1);
+
+            settings.AutoLock = OperateIniFile.ReadIniInt("setting", "autolock", 1) == 1;
+            settings.AutoUnlock = OperateIniFile.ReadIniInt("setting", "autounlock", 1) == 1;
+            settings.ManualLock = OperateIniFile.ReadIniInt("setting", "manuallock", 1) == 1;
+            settings.ManualUnlock = OperateIniFile.ReadIniInt("setting", "manualunlock", 0) == 1;
+            settings.LockWhenSeen = OperateIniFile.ReadIniInt("setting", "lockwhenseen", 0) == 1;
+
+            // 读取延迟设置
+            settings.LockDelay = OperateIniFile.ReadIniInt("setting", "lockdelay", 15);
+            settings.UnlockDelay = OperateIniFile.ReadIniInt("setting", "unlockdelay", 3);
+            settings.ActionWarnSeconds = OperateIniFile.ReadIniInt("setting", "actionwarn", 10);
+            settings.LockOnlyWhenIdle = OperateIniFile.ReadIniInt("setting", "lockonlyidle", 1) == 1;
+            settings.IdleLockSeconds = OperateIniFile.ReadIniInt("setting", "idlelock", 30);
+            settings.HysteresisDb = OperateIniFile.ReadIniInt("setting", "hysteresis", 8);
+            settings.PresenceTimeout = OperateIniFile.ReadIniInt("setting", "presencetimeout", 8);
+            settings.RequireAllDevices = OperateIniFile.ReadIniInt("setting", "requireall", 0) == 1;
+            settings.UseLocalUnlock = OperateIniFile.ReadIniInt("setting", "localunlock", 1) == 1;
+            settings.LowBatteryNotify = OperateIniFile.ReadIniInt("setting", "lowbattery", 0) == 1;
+            settings.LowBatteryPercent = LowBatteryAlert.NormalizeThreshold(
+                OperateIniFile.ReadIniInt("setting", "lowbatterypercent", 20));
+
+            settings.Devices = LoadBindings(devicesPath, settings.DeviceAddress, settings.BluetoothType);
         }
 
         /// <summary>
@@ -82,54 +93,7 @@ namespace UnlockServer.Services
         {
             try
             {
-                OperateIniFile.WriteSafeString("setting", "us", settings.Username);
-                OperateIniFile.WriteSafeString("setting", "pd", settings.Password);
-                OperateIniFile.WriteIniString("setting", "rssi", settings.RssiThreshold.ToString());
-                OperateIniFile.WriteSafeString("setting", "address", settings.DeviceAddress);
-                OperateIniFile.WriteIniInt("setting", "type", settings.BluetoothType);
-                OperateIniFile.WriteIniInt("setting", "autolock", settings.AutoLock ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "autounlock", settings.AutoUnlock ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "manuallock", settings.ManualLock ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "manualunlock", settings.ManualUnlock ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "lockwhenseen", settings.LockWhenSeen ? 1 : 0);
-
-                // 保存延迟设置
-                OperateIniFile.WriteIniInt("setting", "lockdelay", settings.LockDelay);
-                OperateIniFile.WriteIniInt("setting", "unlockdelay", settings.UnlockDelay);
-                OperateIniFile.WriteIniInt("setting", "actionwarn", settings.ActionWarnSeconds);
-                OperateIniFile.WriteIniInt("setting", "lockonlyidle", settings.LockOnlyWhenIdle ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "idlelock", settings.IdleLockSeconds);
-                OperateIniFile.WriteIniInt("setting", "hysteresis", settings.HysteresisDb);
-                OperateIniFile.WriteIniInt("setting", "presencetimeout", settings.PresenceTimeout);
-                OperateIniFile.WriteIniInt("setting", "requireall", settings.RequireAllDevices ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "lowbattery", settings.LowBatteryNotify ? 1 : 0);
-                OperateIniFile.WriteIniInt("setting", "lowbatterypercent", LowBatteryAlert.NormalizeThreshold(settings.LowBatteryPercent));
-                SaveDevices(settings.Devices);
-
-                if (settings.Devices != null && settings.Devices.Count > 0)
-                {
-                    var first = settings.Devices[0];
-                    settings.DeviceAddress = string.IsNullOrEmpty(first.Name)
-                        ? first.Address
-                        : $"{first.Name}[{first.Address}]";
-                    settings.BluetoothType = first.BluetoothType;
-                    OperateIniFile.WriteSafeString("setting", "address", settings.DeviceAddress);
-                    OperateIniFile.WriteIniInt("setting", "type", settings.BluetoothType);
-                }
-
-                if (settings.AutoStart)
-                {
-                    AutoStartHelper.AddStart();
-                }
-                else
-                {
-                    if (AutoStartHelper.IsExists())
-                    {
-                        AutoStartHelper.RemoveStart();
-                    }
-                }
-
-                return true;
+                return SaveConfiguration(settings, OperateIniFile.IniFileName, DevicesPath);
             }
             catch (Exception ex)
             {
@@ -138,27 +102,129 @@ namespace UnlockServer.Services
             }
         }
 
+        private static bool SaveConfiguration(AppSettings settings, string ini, string devices)
+        {
+            var first = settings.Devices != null && settings.Devices.Count > 0 ? settings.Devices[0] : null;
+            var legacyAddress = first == null ? "" : string.IsNullOrEmpty(first.Name)
+                ? first.Address : $"{first.Name}[{first.Address}]";
+            var legacyType = first?.BluetoothType ?? settings.BluetoothType;
+            var files = new ConfigurationFiles(ini, devices);
+            using (files.Open())
+            {
+                if (!files.Save(stage => SaveIniSettings(settings, stage, legacyAddress, legacyType),
+                    stage => SaveDevices(settings.Devices, stage)))
+                    return false;
+            }
+
+            settings.DeviceAddress = legacyAddress;
+            settings.BluetoothType = legacyType;
+            return true;
+        }
+
+        private static bool SaveIniSettings(AppSettings settings, string path, string legacyAddress, int legacyType)
+        {
+            var encryptionKey = AESUtil.GetOrCreateKey(path);
+            bool Write(string key, string value) => OperateIniFile.WriteIniData("setting", key, value, path);
+            bool WriteSafe(string key, string value) => Write(key, AESUtil.AESEncrypt(value, encryptionKey));
+            bool WriteNumber(string key, int value) => Write(key, value.ToString());
+
+            return WriteSafe("ip", settings.ServerIp) &&
+                WriteSafe("pt", settings.ServerPort.ToString()) &&
+                WriteSafe("us", settings.Username) &&
+                WriteSafe("pd", settings.Password) &&
+                WriteNumber("rssi", settings.RssiThreshold) &&
+                WriteSafe("address", legacyAddress) &&
+                WriteNumber("type", legacyType) &&
+                WriteNumber("autolock", settings.AutoLock ? 1 : 0) &&
+                WriteNumber("autounlock", settings.AutoUnlock ? 1 : 0) &&
+                WriteNumber("manuallock", settings.ManualLock ? 1 : 0) &&
+                WriteNumber("manualunlock", settings.ManualUnlock ? 1 : 0) &&
+                WriteNumber("lockwhenseen", settings.LockWhenSeen ? 1 : 0) &&
+                WriteNumber("lockdelay", settings.LockDelay) &&
+                WriteNumber("unlockdelay", settings.UnlockDelay) &&
+                WriteNumber("actionwarn", settings.ActionWarnSeconds) &&
+                WriteNumber("lockonlyidle", settings.LockOnlyWhenIdle ? 1 : 0) &&
+                WriteNumber("idlelock", settings.IdleLockSeconds) &&
+                WriteNumber("hysteresis", settings.HysteresisDb) &&
+                WriteNumber("presencetimeout", settings.PresenceTimeout) &&
+                WriteNumber("requireall", settings.RequireAllDevices ? 1 : 0) &&
+                WriteNumber("localunlock", settings.UseLocalUnlock ? 1 : 0) &&
+                WriteNumber("lowbattery", settings.LowBatteryNotify ? 1 : 0) &&
+                WriteNumber("lowbatterypercent", LowBatteryAlert.NormalizeThreshold(settings.LowBatteryPercent));
+        }
+
+        /// <summary>
+        /// 保存单个设置
+        /// </summary>
+        public void SaveSetting(string key, string value)
+        {
+            SaveLegacySetting(() => OperateIniFile.WriteSafeString("setting", key, value));
+        }
+
+        /// <summary>
+        /// 保存设备地址
+        /// </summary>
+        public void SaveDeviceAddress(string address)
+        {
+            SaveSetting("address", address);
+        }
+
+        /// <summary>
+        /// 保存蓝牙类型
+        /// </summary>
+        public void SaveBluetoothType(int type)
+        {
+            SaveLegacySetting(() => OperateIniFile.WriteIniInt("setting", "type", type));
+        }
+
+        private static void SaveLegacySetting(Func<bool> write)
+        {
+            var files = new ConfigurationFiles(OperateIniFile.IniFileName, DevicesPath);
+            using (files.Open())
+            {
+                files.Recover();
+                if (!write()) LogHelper.WriteLine("保存单项配置失败。");
+            }
+        }
+
         private static string DevicesPath =>
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "devices.json");
 
-        private static List<BoundDevice> LoadDevices()
+        private static List<BoundDevice> LoadBindings(string path, string legacyAddress, int legacyType)
         {
-            try
-            {
-                if (!File.Exists(DevicesPath))
-                    return new List<BoundDevice>();
+            var devices = LoadDevices(path);
+            if (devices != null) return devices;
 
-                var ser = new DataContractJsonSerializer(typeof(List<BoundDevice>));
-                using (var fs = File.OpenRead(DevicesPath))
-                {
-                    return (ser.ReadObject(fs) as List<BoundDevice>) ?? new List<BoundDevice>();
-                }
-            }
-            catch (Exception ex)
+            devices = new List<BoundDevice>();
+            if (!string.IsNullOrWhiteSpace(legacyAddress))
             {
-                LogHelper.WriteLine($"加载设备列表失败: {ex.Message}");
-                return new List<BoundDevice>();
+                devices.Add(new BoundDevice
+                {
+                    Name = ExtractName(legacyAddress),
+                    Address = ExtractAddress(legacyAddress),
+                    BluetoothType = legacyType,
+                    Enabled = true
+                });
             }
+            return devices;
+        }
+
+        private static List<BoundDevice> LoadDevices(string path)
+        {
+            using (var stream = OpenExistingFile(path))
+            {
+                if (stream == null) return null;
+                var serializer = new DataContractJsonSerializer(typeof(List<BoundDevice>));
+                return serializer.ReadObject(stream) as List<BoundDevice> ??
+                    throw new InvalidDataException("绑定设备文件格式无效。");
+            }
+        }
+
+        private static FileStream OpenExistingFile(string path)
+        {
+            try { return File.OpenRead(path); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
         }
 
         /// <summary>
@@ -166,22 +232,27 @@ namespace UnlockServer.Services
         /// </summary>
         public void SaveDeviceList(IEnumerable<BoundDevice> devices)
         {
-            SaveDevices(devices == null ? null : new List<BoundDevice>(devices));
+            var list = devices == null ? new List<BoundDevice>() : new List<BoundDevice>(devices);
+            var files = new ConfigurationFiles(OperateIniFile.IniFileName, DevicesPath);
+            using (files.Open())
+            {
+                files.Recover();
+                var stage = DevicesPath + ".next";
+                SaveDevices(list, stage);
+                if (File.Exists(DevicesPath))
+                    File.Replace(stage, DevicesPath, null);
+                else
+                    File.Move(stage, DevicesPath);
+            }
         }
 
-        private static void SaveDevices(List<BoundDevice> devices)
+        private static void SaveDevices(List<BoundDevice> devices, string path)
         {
-            try
+            var serializer = new DataContractJsonSerializer(typeof(List<BoundDevice>));
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                var ser = new DataContractJsonSerializer(typeof(List<BoundDevice>));
-                using (var fs = File.Create(DevicesPath))
-                {
-                    ser.WriteObject(fs, devices ?? new List<BoundDevice>());
-                }
-            }
-            catch (Exception ex)
-            {
-                LogHelper.WriteLine($"保存设备列表失败: {ex.Message}");
+                serializer.WriteObject(stream, devices ?? new List<BoundDevice>());
+                stream.Flush(true);
             }
         }
 

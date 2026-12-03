@@ -27,6 +27,9 @@ namespace UnlockServer.Models
         private int _hysteresisDb = 8;
         private int _presenceTimeout = 8;
         private bool _requireAllDevices;
+        private bool _useLocalUnlock = true;
+        private string _serverIp = "127.0.0.1";
+        private int _serverPort = 2084;
         private bool _lowBatteryNotify;
         private int _lowBatteryPercent = 20;
         private List<BoundDevice> _devices = new List<BoundDevice>();
@@ -195,6 +198,24 @@ namespace UnlockServer.Models
         {
             get => _requireAllDevices;
             set => SetProperty(ref _requireAllDevices, value);
+        }
+
+        public bool UseLocalUnlock
+        {
+            get => _useLocalUnlock;
+            set => SetProperty(ref _useLocalUnlock, value);
+        }
+
+        public string ServerIp
+        {
+            get => _serverIp;
+            set => SetProperty(ref _serverIp, value);
+        }
+
+        public int ServerPort
+        {
+            get => _serverPort;
+            set => SetProperty(ref _serverPort, value);
         }
 
         public bool LowBatteryNotify

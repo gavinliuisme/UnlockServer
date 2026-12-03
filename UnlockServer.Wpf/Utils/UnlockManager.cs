@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -27,6 +28,7 @@ namespace UnlockServer
         public int hysteresisDb = 8;
         public int presenceTimeout = 8;
         public bool requireAllDevices;
+        public bool useLocalUnlock = true;
         public int actionWarnSeconds = 10;
         public bool lockOnlyWhenIdle = true;
         public int idleLockSeconds = 30;
@@ -38,6 +40,10 @@ namespace UnlockServer
         private readonly Dictionary<string, bool> _inRangeByAddress = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, bool> _freshByAddress = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         private CancellationTokenSource _monitorCancellation;
+        private CancellationTokenSource _unlockRequestCancellation;
+        private Task _unlockWorker = Task.CompletedTask;
+        private CancellationTokenSource _unlockTestCancellation;
+        private Task _unlockTestWorker = Task.CompletedTask;
         private bool _ownsScan;
 
         private int locktimecount;
@@ -61,18 +67,21 @@ namespace UnlockServer
             set => UnlockDelayTime = TimeSpan.FromSeconds(value > 0 ? value : 3);
         }
 
-        private DateTime lastLockTime = DateTime.MinValue;
-        private DateTime lastUnLockTime = DateTime.MinValue;
-        private DateTime? _deviceLeftTime;
-        private DateTime? _deviceEnteredTime;
-        private DateTime _lastTickLog = DateTime.MinValue;
+        private const long NoTimestamp = long.MinValue;
+        private readonly Func<long> _getTimestamp;
+        private long lastLockTime = NoTimestamp;
+        private long lastUnLockTime = NoTimestamp;
+        private long? _deviceLeftTime;
+        private long? _deviceEnteredTime;
+        private long _lastTickLog = NoTimestamp;
         private bool _combinedInRange;
         private volatile bool _unlockTestRunning;
-        private DateTime _lastSoftwareLockTime = DateTime.MinValue;
-        private DateTime _suppressLockUntil = DateTime.MinValue;
+        private volatile int _unlockTestVersion;
+        private long _lastSoftwareLockTime = NoTimestamp;
+        private long _suppressLockUntil = NoTimestamp;
         private enum PendingKind { None, Lock, Unlock }
         private PendingKind _pending = PendingKind.None;
-        private DateTime _pendingUntil = DateTime.MinValue;
+        private long _pendingUntil = NoTimestamp;
         private bool _userCancelledLock;
         private bool _userCancelledUnlock;
         private bool _seenNearbyAfterManualUnlock;
@@ -81,7 +90,18 @@ namespace UnlockServer
         private ActionToast _actionToast;
         private int _pendingVersion;
         private int _cancelVersion;
+        private int _completedToastVersion;
         public Action<bool> UnlockTestFinished;
+
+        public UnlockManager() : this(Stopwatch.GetTimestamp) { }
+
+        internal UnlockManager(Func<long> getTimestamp)
+        {
+            _getTimestamp = getTimestamp;
+        }
+
+        private static double ElapsedSeconds(long previous, long now) => previous == NoTimestamp
+            ? double.PositiveInfinity : (now - (double)previous) / Stopwatch.Frequency;
 
         public static bool IsValidBluetoothAddress(string address)
         {
@@ -93,10 +113,12 @@ namespace UnlockServer
         {
             lock (lockLock)
             {
+                CancelUnlockRequest();
                 DismissPending();
                 var previous = new Dictionary<string, bool>(_inRangeByAddress, StringComparer.OrdinalIgnoreCase);
                 _bound.Clear();
                 _inRangeByAddress.Clear();
+                _freshByAddress.Clear();
                 if (devices != null)
                 {
                     foreach (var d in devices)
@@ -115,6 +137,15 @@ namespace UnlockServer
             }
         }
 
+        public void setunlockaddress(string address)
+        {
+            if (string.IsNullOrWhiteSpace(address)) return;
+            SetBoundDevices(new[]
+            {
+                new BoundDevice { Address = address, Enabled = true, BluetoothType = bletype == 1 ? 1 : 2 }
+            });
+        }
+
         public void Start()
         {
             if (_monitorCancellation != null) return;
@@ -123,7 +154,6 @@ namespace UnlockServer
             {
                 bletype = ResolveScanType();
                 _bluetooth = UnlockServer.Services.BluetoothService.Shared;
-                _bluetooth.BluetoothType = bletype;
                 PushWatchSets();
                 sessionSwitchClass.SessionLockAction = () =>
                 {
@@ -192,26 +222,42 @@ namespace UnlockServer
         public void Stop()
         {
             lock (lockLock)
+                StopCore();
+        }
+
+        public Task StopAndDrainAsync()
+        {
+            lock (lockLock)
             {
-                _monitorCancellation?.Cancel();
-                _monitorCancellation = null;
-                DismissPending();
-                sessionSwitchClass?.Close();
-                if (_ownsScan)
-                {
-                    _ownsScan = false;
-                    _bluetooth?.RemoveScanUser();
-                }
-                LogHelper.WriteLine("解锁监控已停止");
+                StopCore();
+                return Task.WhenAll(_unlockWorker, _unlockTestWorker);
             }
         }
 
+        private void StopCore()
+        {
+            _monitorCancellation?.Cancel();
+            _monitorCancellation = null;
+            CancelUnlockRequest();
+            _unlockTestVersion++;
+            _unlockTestCancellation?.Cancel();
+            DismissPending();
+            sessionSwitchClass?.Close();
+            if (_ownsScan)
+            {
+                _ownsScan = false;
+                _bluetooth?.RemoveScanUser();
+            }
+            LogHelper.WriteLine("解锁监控已停止");
+        }
+
         public void ApplyRuntimeSettings(int threshold, int hysteresis, int timeout, int lockSec, int unlockSec,
-            int warnSec, bool autoLock, bool autoUnlock, bool manualLock, bool manualUnlock, bool requireAll,
+            int warnSec, bool autoLock, bool autoUnlock, bool manualLock, bool manualUnlock, bool requireAll, bool localUnlock,
             bool onlyIdle, int idleSec, bool relockWhenSeen)
         {
             lock (lockLock)
             {
+                CancelUnlockRequest();
                 DismissPending();
                 rssiyuzhi = threshold;
                 hysteresisDb = hysteresis < 0 ? 0 : hysteresis;
@@ -225,6 +271,7 @@ namespace UnlockServer
                 manualunlock = manualUnlock;
                 lockWhenSeen = relockWhenSeen;
                 requireAllDevices = requireAll;
+                useLocalUnlock = localUnlock;
                 lockOnlyWhenIdle = onlyIdle;
                 idleLockSeconds = idleSec < 1 ? 1 : idleSec;
             }
@@ -289,8 +336,8 @@ namespace UnlockServer
                 {
                     PublishAutoConnectOnlyStatus();
                     DismissPending();
-                    if (LocalUnlock.ConsumeUnlockNow(out var emptySession))
-                        LocalUnlock.WriteUnlockHint("away", emptySession);
+                    if (LocalUnlock.ConsumeUnlockNow(out var emptySession, out var unboundClick))
+                        LocalUnlock.WriteUnlockHint("away", emptySession, unboundClick);
                     return;
                 }
                 bool islocked = (sessionSwitchClass != null && sessionSwitchClass.IsLocked)
@@ -300,6 +347,7 @@ namespace UnlockServer
 
                 var snapshot = _bluetooth.GetDevices();
                 var now = DateTime.Now;
+                var timestamp = _getTimestamp();
                 bool scanHealthy = !_bluetooth.LooksLikeScanStall();
                 int scanSilence = _bluetooth.ScanSilenceSeconds;
                 int inRangeCount = 0;
@@ -336,7 +384,6 @@ namespace UnlockServer
                     }
                     else
                     {
-                        // 扫描恢复期间可以暂缓锁屏，但不能把过期信号显示成还在旁边。
                         inRange = !islocked && !scanHealthy &&
                             _inRangeByAddress.TryGetValue(bound.Address, out var previous) && previous;
                         status = !scanHealthy || found?.LastSeen == DateTime.MinValue
@@ -372,10 +419,10 @@ namespace UnlockServer
                 var title = BuildPresenceSummary(enabled, freshInRangeCount, bestRssi, freshInRange, scanHealthy);
                 UpdategRssi?.Invoke(title, freshInRange);
 
-                var shouldLog = (DateTime.Now - _lastTickLog).TotalSeconds >= 15;
+                var shouldLog = ElapsedSeconds(_lastTickLog, timestamp) >= 15;
                 if (shouldLog)
                 {
-                    _lastTickLog = DateTime.Now;
+                    _lastTickLog = timestamp;
                     LogHelper.WriteLine(scanHealthy
                         ? $"监控: {inRangeCount}/{enabled.Count} 在范围内"
                         : $"监控: 扫描暂无广播 {scanSilence}s，保持上次状态 {inRangeCount}/{enabled.Count}");
@@ -383,15 +430,21 @@ namespace UnlockServer
 
                 if (_unlockTestRunning)
                 {
-                    DropUnlockClickDuringTest();
+                    if (LocalUnlock.ConsumeUnlockNow(out _, out _))
+                        LogHelper.WriteLine("解锁测试进行中，忽略点击解锁");
                     return;
                 }
 
-                bool clickHere = freshInRange;
-
-                if (LocalUnlock.ConsumeUnlockNow(out var targetSession))
+                if (LocalUnlock.ConsumeUnlockNow(out var targetSession, out var clickId))
                 {
-                    HandleClickUnlock(targetSession, clickHere);
+                    HandleClickUnlock(targetSession, clickId, freshInRange);
+                    return;
+                }
+
+                if (_unlockRequestCancellation != null)
+                {
+                    if (!freshInRange)
+                        CancelUnlockRequest();
                     return;
                 }
 
@@ -434,7 +487,7 @@ namespace UnlockServer
                         DismissPending();
                     if (_deviceEnteredTime == null)
                     {
-                        _deviceEnteredTime = DateTime.Now;
+                        _deviceEnteredTime = timestamp;
                         LogHelper.WriteLine("设备进入范围，开始解锁计时");
                     }
 
@@ -452,9 +505,9 @@ namespace UnlockServer
                             return;
                         }
 
-                        var timeInRange = DateTime.Now - _deviceEnteredTime.Value;
-                        if (timeInRange >= UnlockDelayTime &&
-                            (DateTime.Now - lastUnLockTime) >= UnlockCooldown)
+                        var timeInRange = ElapsedSeconds(_deviceEnteredTime.Value, timestamp);
+                        if (timeInRange >= UnlockDelayTime.TotalSeconds &&
+                            ElapsedSeconds(lastUnLockTime, timestamp) >= UnlockCooldown.TotalSeconds)
                         {
                             RequestAction(PendingKind.Unlock);
                         }
@@ -477,13 +530,13 @@ namespace UnlockServer
                         DismissPending();
                     if (_deviceLeftTime == null)
                     {
-                        _deviceLeftTime = DateTime.Now;
+                        _deviceLeftTime = timestamp;
                         LogHelper.WriteLine("设备离开范围，开始锁定计时");
                     }
 
                     if (!islocked && isautolock)
                     {
-                        if (DateTime.Now < _suppressLockUntil)
+                        if (timestamp < _suppressLockUntil)
                         {
                             if (shouldLog) LogHelper.WriteLine("自动锁屏冷却中，暂不锁屏");
                             return;
@@ -510,9 +563,9 @@ namespace UnlockServer
                             return;
                         }
 
-                        var timeOutOfRange = DateTime.Now - _deviceLeftTime.Value;
-                        if (timeOutOfRange >= LockDelayTime &&
-                            (DateTime.Now - lastLockTime) >= LockCooldown)
+                        var timeOutOfRange = ElapsedSeconds(_deviceLeftTime.Value, timestamp);
+                        if (timeOutOfRange >= LockDelayTime.TotalSeconds &&
+                            ElapsedSeconds(lastLockTime, timestamp) >= LockCooldown.TotalSeconds)
                         {
                             RequestAction(PendingKind.Lock);
                         }
@@ -545,7 +598,8 @@ namespace UnlockServer
             }
         }
 
-        private string BuildPresenceSummary(List<BoundDevice> enabled, int inRangeCount, short bestRssi, bool isInRange, bool scanHealthy)
+        private static string BuildPresenceSummary(List<BoundDevice> enabled, int inRangeCount, short bestRssi,
+            bool isInRange, bool scanHealthy)
         {
             if (!scanHealthy && !isInRange)
                 return "正在重新寻找设备";
@@ -576,50 +630,34 @@ namespace UnlockServer
             return rssi >= rssiyuzhi + half;
         }
 
-        private void DropUnlockClickDuringTest()
-        {
-            if (!LocalUnlock.ConsumeUnlockNow(out _)) return;
-            LocalUnlock.ClearUnlockHint();
-            LogHelper.WriteLine("解锁测试进行中，忽略点击解锁");
-        }
-
-        private void HandleClickUnlock(uint targetSession, bool deviceHere)
+        private void HandleClickUnlock(uint targetSession, Guid clickId, bool deviceHere)
         {
             // 点击来自物理控制台锁屏，与后台所在 RDP 会话是否锁定无关。
             if (!deviceHere)
             {
+                CancelUnlockRequest();
+                if (_pending == PendingKind.Unlock)
+                    DismissPending();
                 LogHelper.WriteLine("点击解锁：设备不在旁边");
-                LocalUnlock.WriteUnlockHint("away", targetSession);
+                LocalUnlock.WriteUnlockHint("away", targetSession, clickId);
                 return;
             }
 
             LogHelper.WriteLine($"点击解锁：目标会话 {targetSession}，设备在旁边");
             _userCancelledUnlock = false;
             DismissPending();
-            if (sessionSwitchClass != null)
-            {
-                sessionSwitchClass.dounlocking = true;
-                sessionSwitchClass.isLockBySoft = false;
-            }
-            if (!DoUnlock(targetSession))
-            {
-                if (sessionSwitchClass != null)
-                    sessionSwitchClass.dounlocking = false;
-                LogHelper.WriteLine("点击解锁失败");
-                LocalUnlock.WriteUnlockHint("fail", targetSession);
-            }
+            StartUnlockRequest(targetSession, clickId);
         }
 
         private void HandleUserUnlockAfterSoftwareLock()
         {
             if (sessionSwitchClass == null || sessionSwitchClass.isUnlockBySoft)
                 return;
-            if (_lastSoftwareLockTime == DateTime.MinValue)
-                return;
-            if ((DateTime.Now - _lastSoftwareLockTime).TotalSeconds > 20)
+            var now = _getTimestamp();
+            if (ElapsedSeconds(_lastSoftwareLockTime, now) > 20)
                 return;
 
-            _suppressLockUntil = DateTime.Now.AddMinutes(3);
+            _suppressLockUntil = now + 180 * Stopwatch.Frequency;
             LogHelper.WriteLine("用户立即解锁，暂停自动锁屏 3 分钟");
             Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
                 ToastService.Show("已暂停自动锁屏 3 分钟")));
@@ -627,8 +665,7 @@ namespace UnlockServer
 
         public void MarkSoftwareLock()
         {
-            _lastSoftwareLockTime = DateTime.Now;
-            lastLockTime = DateTime.Now;
+            _lastSoftwareLockTime = lastLockTime = _getTimestamp();
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -652,9 +689,13 @@ namespace UnlockServer
 
         private void RequestAction(PendingKind kind)
         {
+            var now = _getTimestamp();
             if (_pending == kind)
             {
-                if (DateTime.Now >= _pendingUntil) ExecutePending(kind);
+                var finished = _pendingUntil == NoTimestamp
+                    ? Volatile.Read(ref _completedToastVersion) == Volatile.Read(ref _pendingVersion)
+                    : now >= _pendingUntil;
+                if (finished) ExecutePending(kind);
                 return;
             }
             if (_pending != PendingKind.None)
@@ -668,26 +709,41 @@ namespace UnlockServer
 
             _pending = kind;
             var version = Interlocked.Increment(ref _pendingVersion);
-            _pendingUntil = DateTime.Now.AddSeconds(actionWarnSeconds);
+            var warningSeconds = actionWarnSeconds;
             var title = kind == PendingKind.Lock ? "即将锁屏" : "即将解锁";
-            LogHelper.WriteLine($"{title}，{actionWarnSeconds} 秒内可取消");
+            LogHelper.WriteLine($"{title}，{warningSeconds} 秒内可取消");
 
             bool locked = (sessionSwitchClass != null && sessionSwitchClass.IsLocked)
                 || WanClient.IsSessionLocked();
             if (kind == PendingKind.Unlock)
-                LocalUnlock.WriteUnlockWarn(actionWarnSeconds);
+                LocalUnlock.WriteUnlockWarn(warningSeconds);
 
             if (kind == PendingKind.Unlock && locked)
+            {
+                _pendingUntil = now + warningSeconds * Stopwatch.Frequency;
                 return;
+            }
 
+            // A desktop warning can be queued or delayed by the dispatcher. Only the
+            // toast can acknowledge that the user had the full cancellation window.
+            _pendingUntil = NoTimestamp;
             Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
             {
                 if (Volatile.Read(ref _pendingVersion) != version) return;
-                _actionToast?.Dismiss();
-                _actionToast = ToastService.ShowAction(
-                    title, "点击这条提示可取消本次操作", actionWarnSeconds,
-                    () => Interlocked.Exchange(ref _cancelVersion, version),
-                    () => { /* The monitor checks presence and executes on its next tick. */ });
+                void Cancel() => Interlocked.Exchange(ref _cancelVersion, version);
+                try
+                {
+                    _actionToast?.Dismiss();
+                    _actionToast = ToastService.ShowAction(
+                        title, "点击这条提示可取消本次操作", warningSeconds, Cancel,
+                        () => Interlocked.Exchange(ref _completedToastVersion, version));
+                    if (_actionToast == ActionToast.Empty) Cancel();
+                }
+                catch (Exception ex)
+                {
+                    LogHelper.WriteLine($"显示锁屏或解锁提示失败: {ex.Message}");
+                    Cancel();
+                }
             }));
         }
 
@@ -713,12 +769,7 @@ namespace UnlockServer
             else if (kind == PendingKind.Unlock)
             {
                 LogHelper.WriteLine("执行解锁");
-                if (sessionSwitchClass != null)
-                {
-                    sessionSwitchClass.dounlocking = true;
-                    sessionSwitchClass.isLockBySoft = false;
-                }
-                if (!DoUnlock()) isunlockfail = true;
+                StartUnlockRequest();
             }
         }
 
@@ -730,7 +781,7 @@ namespace UnlockServer
             if (kind == PendingKind.Lock)
             {
                 _userCancelledLock = true;
-                lastLockTime = DateTime.Now;
+                lastLockTime = _getTimestamp();
                 LogHelper.WriteLine("用户取消本次锁屏");
                 Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
                     ToastService.Show("已取消本次锁屏")));
@@ -738,7 +789,7 @@ namespace UnlockServer
             else
             {
                 _userCancelledUnlock = true;
-                lastUnLockTime = DateTime.Now;
+                lastUnLockTime = _getTimestamp();
                 LogHelper.WriteLine("用户取消本次解锁");
                 Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
                     ToastService.Show("已取消本次解锁")));
@@ -749,7 +800,7 @@ namespace UnlockServer
         {
             if (_pending == PendingKind.None) return;
             _pending = PendingKind.None;
-            _pendingUntil = DateTime.MinValue;
+            _pendingUntil = NoTimestamp;
             var version = Interlocked.Increment(ref _pendingVersion);
             LocalUnlock.ClearUnlockWarn();
             Application.Current?.Dispatcher?.BeginInvoke(new Action(() =>
@@ -760,74 +811,187 @@ namespace UnlockServer
             }));
         }
 
-        private void DoLock()
+        private bool DoLock()
         {
-            MarkSoftwareLock();
-            WanClient.LockPc();
-            LogHelper.WriteLine("已执行锁屏");
+            if (WanClient.LockPc())
+            {
+                MarkSoftwareLock();
+                LogHelper.WriteLine("已请求锁屏");
+                return true;
+            }
+            lastLockTime = _getTimestamp();
+            if (sessionSwitchClass != null)
+                sessionSwitchClass.dolocking = false;
+            return false;
         }
 
-        private bool DoUnlock(uint? targetSession = null)
+        private static bool Unlock(uint? targetSession, bool preferLocal, CancellationToken cancellation)
         {
-            lastUnLockTime = DateTime.Now;
-            _deviceEnteredTime = null;
-
-            if (LocalUnlock.CanUnlock())
+            if (cancellation.IsCancellationRequested) return false;
+            if (preferLocal && LocalUnlock.CanUnlock())
             {
-                var local = LocalUnlock.RequestUnlock(targetSession);
-                LogHelper.WriteLine($"解锁结果: {local}");
-                return local;
+                var local = LocalUnlock.RequestUnlock(targetSession, cancellation);
+                LogHelper.WriteLine($"本机解锁结果: {local}");
+                if (local) return true;
             }
 
-            LogHelper.WriteLine("无法解锁：请先到「解锁」页填写密码并启用");
-            return false;
+            // 旧远程服务不支持会话寻址，显式本机点击不能回退并解开错误会话。
+            if (targetSession.HasValue || cancellation.IsCancellationRequested) return false;
+            if (!WanClient.isConfigVal())
+            {
+                LogHelper.WriteLine("无法解锁：请先启用本机解锁，或配置远程解锁服务");
+                return false;
+            }
+
+            var remote = WanClient.UnlockPc(cancellation);
+            LogHelper.WriteLine($"远程解锁结果: {remote}");
+            return remote;
+        }
+
+        private void StartUnlockRequest(uint? targetSession = null, Guid clickId = default)
+        {
+            CancelUnlockRequest();
+            lastUnLockTime = _getTimestamp();
+            _deviceEnteredTime = null;
+            if (sessionSwitchClass != null)
+            {
+                sessionSwitchClass.dounlocking = true;
+                sessionSwitchClass.isLockBySoft = false;
+            }
+
+            var previous = _unlockWorker;
+            var preferLocal = useLocalUnlock;
+            var request = new CancellationTokenSource();
+            _unlockRequestCancellation = request;
+            _unlockWorker = Task.Run(async () =>
+            {
+                using (request)
+                {
+                    bool ok = false;
+                    try
+                    {
+                        // A retry must let the previous worker withdraw its request and close the session file lock.
+                        await previous.ConfigureAwait(false);
+                        ok = Unlock(targetSession, preferLocal, request.Token);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogHelper.WriteLine($"解锁请求失败: {ex.Message}");
+                    }
+                    finally
+                    {
+                        lock (lockLock)
+                        {
+                            if (ReferenceEquals(_unlockRequestCancellation, request))
+                            {
+                                _unlockRequestCancellation = null;
+                                if (!ok && sessionSwitchClass != null)
+                                    sessionSwitchClass.dounlocking = false;
+                                if (targetSession.HasValue)
+                                    LocalUnlock.WriteUnlockHint(ok ? "" : "fail", targetSession.Value, clickId);
+                                else
+                                    isunlockfail = !ok;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        private void CancelUnlockRequest()
+        {
+            var request = _unlockRequestCancellation;
+            if (request == null) return;
+            _unlockRequestCancellation = null;
+            if (sessionSwitchClass != null)
+                sessionSwitchClass.dounlocking = false;
+            request.Cancel();
         }
 
         public bool BeginUnlockTest(int delaySeconds, out string error)
         {
-            error = null;
-            if (_unlockTestRunning)
-            {
-                error = "已有解锁测试在进行。";
-                return false;
-            }
-
-            if (!LocalUnlock.CanUnlock())
-            {
-                error = "请先到「解锁」页填写密码并启用。";
-                return false;
-            }
-
             lock (lockLock)
             {
+                error = null;
                 if (_unlockTestRunning)
                 {
                     error = "已有解锁测试在进行。";
                     return false;
                 }
 
-                if (sessionSwitchClass == null)
-                    sessionSwitchClass = new SessionSwitchClass();
+                if (!LocalUnlock.CanUnlock() && !WanClient.isConfigVal())
+                {
+                    error = "请先启用本机解锁，或配置远程解锁服务。";
+                    return false;
+                }
 
-                sessionSwitchClass.dolocking = true;
-                sessionSwitchClass.isLockBySoft = true;
-                DropUnlockClickDuringTest();
+                if (WanClient.QueryCurrentSessionLocked() != false)
+                {
+                    error = "无法确认当前会话处于已解锁状态，请在桌面上重试。";
+                    return false;
+                }
+
+                var session = sessionSwitchClass ?? (sessionSwitchClass = new SessionSwitchClass());
+                CancelUnlockRequest();
+                DismissPending();
+                var previous = _unlockWorker;
+                var request = new CancellationTokenSource();
+                _unlockTestCancellation = request;
                 _unlockTestRunning = true;
+                var version = ++_unlockTestVersion;
+                var wait = delaySeconds > 0 ? delaySeconds : 5;
+                var completed = UnlockTestFinished;
+                _unlockTestWorker = Task.Run(() => RunUnlockTestAsync(session, previous, wait, request, version, completed));
+                return true;
             }
+        }
 
-            var wait = delaySeconds > 0 ? delaySeconds : 5;
-            Task.Run(() =>
+        private async Task RunUnlockTestAsync(SessionSwitchClass session, Task previousUnlock,
+            int delaySeconds, CancellationTokenSource request, int version, Action<bool> completed)
+        {
+            using (request)
             {
+                var cancellation = request.Token;
                 bool ok = false;
                 try
                 {
-                    _bluetooth?.NotifySessionLocked();
-                    DoLock();
-                    Thread.Sleep(wait * 1000);
-                    sessionSwitchClass.dounlocking = true;
-                    ok = DoUnlock();
-                    LogHelper.WriteLine($"解锁测试结果: {ok}");
+                    await previousUnlock.ConfigureAwait(false);
+                    lock (lockLock)
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        if (WanClient.QueryCurrentSessionLocked() != false)
+                        {
+                            LogHelper.WriteLine("解锁测试中止：开始前无法确认会话已解锁。");
+                            return;
+                        }
+                        session.dolocking = true;
+                        session.isLockBySoft = true;
+                        if (!DoLock()) return;
+                    }
+
+                    if (!await WaitForSessionStateAsync(true, cancellation).ConfigureAwait(false))
+                    {
+                        LogHelper.WriteLine("解锁测试中止：Windows 未确认锁屏。");
+                        return;
+                    }
+
+                    await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellation).ConfigureAwait(false);
+                    lock (lockLock)
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        if (WanClient.QueryCurrentSessionLocked() != true)
+                        {
+                            LogHelper.WriteLine("解锁测试中止：测试解锁前无法确认会话仍处于锁定状态。");
+                            return;
+                        }
+                        session.dounlocking = true;
+                        lastUnLockTime = _getTimestamp();
+                        _deviceEnteredTime = null;
+                    }
+                    ok = Unlock(null, true, cancellation) &&
+                        await WaitForSessionStateAsync(false, cancellation).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
                 catch (Exception ex)
                 {
                     LogHelper.WriteLine($"解锁测试失败: {ex.Message}");
@@ -836,21 +1000,44 @@ namespace UnlockServer
                 {
                     lock (lockLock)
                     {
-                        DropUnlockClickDuringTest();
+                        if (!ok)
+                        {
+                            session.dolocking = false;
+                            session.dounlocking = false;
+                        }
+                        _unlockTestCancellation = null;
                         _unlockTestRunning = false;
                     }
-                    var done = UnlockTestFinished;
-                    if (done != null)
+
+                    if (!cancellation.IsCancellationRequested && completed != null)
                     {
+                        LogHelper.WriteLine($"解锁测试结果: {ok}");
+                        void PublishResult()
+                        {
+                            if (version == _unlockTestVersion)
+                                completed(ok);
+                        }
+
                         var dispatcher = Application.Current?.Dispatcher;
                         if (dispatcher != null && !dispatcher.CheckAccess())
-                            dispatcher.BeginInvoke(new Action(() => done(ok)));
+                            _ = dispatcher.BeginInvoke(new Action(PublishResult));
                         else
-                            done(ok);
+                            PublishResult();
                     }
                 }
-            });
-            return true;
+            }
+        }
+
+        private static async Task<bool> WaitForSessionStateAsync(bool locked, CancellationToken cancellation)
+        {
+            var elapsed = Stopwatch.StartNew();
+            while (elapsed.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (WanClient.QueryCurrentSessionLocked() == locked) return true;
+                await Task.Delay(100, cancellation).ConfigureAwait(false);
+            }
+            return false;
         }
     }
 }

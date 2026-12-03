@@ -18,8 +18,13 @@ namespace System.Windows.Threading
     public class Dispatcher
     {
         private readonly Queue<Action> queue = new Queue<Action>();
-        public void BeginInvoke(Action action) { lock (queue) queue.Enqueue(action); }
-        public bool CheckAccess() => true;
+        public object BeginInvoke(Action action)
+        {
+            lock (queue) queue.Enqueue(action);
+            return null;
+        }
+        public bool HasAccess { get; set; } = true;
+        public bool CheckAccess() => HasAccess;
         public void Drain()
         {
             while (true)
@@ -62,32 +67,56 @@ namespace UnlockServer
     }
     public static class WanClient
     {
-        public static int Locks, LockThread;
-        public static bool IsSessionLocked() => false;
-        public static void LockPc() { Locks++; LockThread = Environment.CurrentManagedThreadId; }
+        public static int Locks, Unlocks, LockThread;
+        public static Func<CancellationToken, bool> RemoteUnlock;
+        public static bool? SessionLocked;
+        public static Func<bool> LockRequest;
+        public static bool IsSessionLocked() => QueryCurrentSessionLocked() ?? false;
+        internal static bool? QueryCurrentSessionLocked() => SessionLocked;
+        public static bool LockPc()
+        {
+            Locks++;
+            LockThread = Environment.CurrentManagedThreadId;
+            return LockRequest?.Invoke() ?? true;
+        }
+        public static bool UnlockPc(CancellationToken cancellation = default)
+        {
+            Unlocks++;
+            return RemoteUnlock?.Invoke(cancellation) ?? true;
+        }
+        public static bool isConfigVal() => true;
     }
     public static class LocalUnlock
     {
         public static bool ClickUnlock, Available, UnlockResult = true;
         public static uint ClickSession = 7;
+        public static Guid ClickId;
+        public static Guid? HintClickId;
         public static uint? RequestedSession, HintSession;
         public static string Hint;
         public static int Requests;
+        public static Func<uint?, CancellationToken, bool> LocalRequest;
         public static bool CanUnlock() => Available;
-        public static bool RequestUnlock(uint? targetSession = null)
+        public static bool RequestUnlock(uint? targetSession = null, CancellationToken cancellation = default)
         {
             Requests++;
             RequestedSession = targetSession;
-            return UnlockResult;
+            return LocalRequest?.Invoke(targetSession, cancellation) ?? UnlockResult;
         }
-        public static bool ConsumeUnlockNow(out uint sessionId)
+        public static bool ConsumeUnlockNow(out uint sessionId, out Guid clickId)
         {
             sessionId = ClickSession;
+            clickId = ClickId;
             var result = ClickUnlock; ClickUnlock = false; return result;
         }
         public static bool ConsumeUnlockCancel() => false;
         public static void ClearUnlockHint() { }
-        public static void WriteUnlockHint(string hint, uint? sessionId = null) { Hint = hint; HintSession = sessionId; }
+        public static void WriteUnlockHint(string hint, uint sessionId, Guid clickId)
+        {
+            Hint = hint;
+            HintSession = sessionId;
+            HintClickId = clickId;
+        }
         public static void ClearUnlockWarn() { }
         public static void WriteUnlockWarn(int seconds) { }
     }
@@ -101,6 +130,7 @@ namespace UnlockServer.Views
     }
     public class ActionToast
     {
+        public static readonly ActionToast Empty = new ActionToast();
         public Action Cancel, Timeout;
         public bool Dismissed;
         public void Dismiss() { Dismissed = true; }

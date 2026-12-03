@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <commctrl.h>
 #include <dpapi.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
@@ -10,25 +11,28 @@
 #include <strsafe.h>
 #include <shlguid.h>
 #include <shlwapi.h>
+#include <UIAutomation.h>
 #include <algorithm>
+#include <charconv>
+#include <climits>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
-#include <UIAutomation.h>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
-#pragma comment(lib, "uiautomationcore.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "credui.lib")
 #pragma comment(lib, "secur32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
-#pragma comment(lib, "propsys.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "uiautomationcore.lib")
 
 static HMODULE g_hModule = nullptr;
 static LONG g_dllRef = 0;
@@ -59,7 +63,7 @@ struct ProviderPaths
         if (directory.empty()) return;
 
         directory += L"\\UnlockServer\\";
-        // 每个 LogonUI 只读写自己会话的指令。查找目录不能放在 DllMain 里。
+        // Every LogonUI reads only its own session's request and feedback.
         const auto session = directory + L"unlock." + std::to_wstring(CurrentSessionId()) + L".";
         credential = directory + L"local.cred";
         log = directory + L"provider.log";
@@ -74,12 +78,10 @@ struct ProviderPaths
 
 static const ProviderPaths& Paths()
 {
+    // Shell folder lookup must run outside DllMain's loader lock.
     static const ProviderPaths paths;
     return paths;
 }
-static const DWORD kIdlePollMs = 1000;
-static const ULONGLONG kNotifyRetryMs = 2000;
-static const DWORD kLogMaxBytes = 256 * 1024;
 
 enum FieldId { FID_TILE = 0, FID_TITLE = 1, FID_SUBTITLE = 2, FID_UNLOCK_NOW = 3, FID_CANCEL = 4, FID_COUNT = 5 };
 
@@ -133,34 +135,11 @@ static HBITMAP CreateTileBitmap()
     return bmp;
 }
 
-// LogonUI 会删除返回的位图，缓存的原图只用于复制。
-static HBITMAP CopyTileBitmap()
-{
-    static HBITMAP cached = nullptr;
-    if (!cached)
-        cached = CreateTileBitmap();
-    if (!cached)
-        return nullptr;
-    return (HBITMAP)CopyImage(cached, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
-}
-
 static void ProvLog(const char* msg)
 {
-    HANDLE h = CreateFileW(Paths().log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE h = CreateFileW(Paths().log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
-
-    LARGE_INTEGER size = {};
-    if (!GetFileSizeEx(h, &size) || size.QuadPart >= kLogMaxBytes)
-    {
-        SetFilePointer(h, 0, nullptr, FILE_BEGIN);
-        SetEndOfFile(h);
-    }
-    else
-    {
-        SetFilePointer(h, 0, nullptr, FILE_END);
-    }
-
     SYSTEMTIME st;
     GetLocalTime(&st);
     char line[512];
@@ -168,8 +147,8 @@ static void ProvLog(const char* msg)
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, msg ? msg : "");
     if (n > 0)
     {
-        DWORD written = 0;
-        WriteFile(h, line, (DWORD)n, &written, nullptr);
+        DWORD w = 0;
+        WriteFile(h, line, (DWORD)n, &w, nullptr);
     }
     CloseHandle(h);
 }
@@ -178,8 +157,9 @@ static void SafeRelease(IUnknown** pp)
 {
     if (pp && *pp)
     {
-        (*pp)->Release();
+        auto* value = *pp;
         *pp = nullptr;
+        value->Release();
     }
 }
 
@@ -224,12 +204,18 @@ static bool IsUnlockRequested(unsigned long long* token = nullptr)
     return true;
 }
 
-static unsigned long long ReadRequestToken()
+static unsigned long long NowDotNetTicks()
 {
-    unsigned long long token = 0;
-    if (!IsUnlockRequested(&token)) return 0;
-    return token;
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER now;
+    now.LowPart = ft.dwLowDateTime;
+    now.HighPart = ft.dwHighDateTime;
+    const unsigned long long epochDiff = 504911232000000000ULL;
+    return now.QuadPart + epochDiff;
 }
+
+static const ULONGLONG kNotifyRetryMs = 2000;
 
 struct UnlockNotifyDecision
 {
@@ -276,83 +262,77 @@ static void CommitUnlockNotify(UnlockNotifyState* state, ULONGLONG nowTick, unsi
     }
 }
 
-static unsigned long long NowDotNetTicks()
-{
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER now;
-    now.LowPart = ft.dwLowDateTime;
-    now.HighPart = ft.dwHighDateTime;
-    const unsigned long long epochDiff = 504911232000000000ULL;
-    return now.QuadPart + epochDiff;
-}
-
-static unsigned long long ReadWarnExpiry()
-{
-    char raw[64] = {};
-    if (!ReadUtf8File(Paths().warning.c_str(), raw, sizeof(raw))) return 0;
-    unsigned long long ticks = 0;
-    if (sscanf_s(raw, "%llu", &ticks) != 1) return 0;
-    return ticks;
-}
-
-static int RemainFromExpiry(unsigned long long ticks)
-{
-    if (ticks == 0) return 0;
-    unsigned long long nowTicks = NowDotNetTicks();
-    if (nowTicks >= ticks) return 0;
-    return (int)((ticks - nowTicks) / 10000000ULL);
-}
-
 static bool GetWarnRemain(int* seconds)
 {
     if (!seconds) return false;
-    *seconds = RemainFromExpiry(ReadWarnExpiry());
-    return *seconds > 0;
+    *seconds = 0;
+    char raw[64] = {};
+    if (!ReadUtf8File(Paths().warning.c_str(), raw, sizeof(raw))) return false;
+    const auto end = raw + strlen(raw);
+    const auto separator = strchr(raw, '|');
+    unsigned long long deadline = 0;
+    const auto legacyEnd = separator ? separator : end;
+    const auto legacy = std::from_chars(raw, legacyEnd, deadline);
+    if (legacy.ec != std::errc() || legacy.ptr != legacyEnd || !deadline) return false;
+
+    unsigned long long now = 0;
+    unsigned long long ticksPerSecond = 10000000;
+    if (separator)
+    {
+        const auto deadlineSeparator = strchr(separator + 1, '|');
+        if (!deadlineSeparator) return false;
+        unsigned long long started = 0;
+        const auto start = std::from_chars(separator + 1, deadlineSeparator, started);
+        const auto expiry = std::from_chars(deadlineSeparator + 1, end, deadline);
+        if (start.ec != std::errc() || start.ptr != deadlineSeparator ||
+            expiry.ec != std::errc() || expiry.ptr != end) return false;
+        now = GetTickCount64();
+        if (now < started) return false;
+        ticksPerSecond = 1000;
+    }
+    else
+    {
+        now = NowDotNetTicks();
+    }
+    if (now >= deadline) return false;
+    *seconds = static_cast<int>((std::min)((deadline - now - 1) / ticksPerSecond + 1,
+        static_cast<unsigned long long>(INT_MAX)));
+    return true;
 }
 
-static DWORD NextWarnWaitMs(unsigned long long expiry)
+class InputDesktopAttachment
 {
-    if (expiry == 0) return kIdlePollMs;
-    unsigned long long nowTicks = NowDotNetTicks();
-    if (nowTicks >= expiry) return kIdlePollMs;
-    unsigned long long intoSecond = (expiry - nowTicks) % 10000000ULL;
-    unsigned long long remain100ns = intoSecond == 0 ? 10000000ULL : intoSecond;
-    DWORD ms = (DWORD)(remain100ns / 10000ULL);
-    if (ms < 50) ms = 50;
-    if (ms > kIdlePollMs) ms = kIdlePollMs;
-    return ms;
-}
+public:
+    InputDesktopAttachment() : _original(GetThreadDesktop(GetCurrentThreadId()))
+    {
+        if (!_original) return;
+        constexpr ACCESS_MASK access = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_ALL;
+        _input = OpenInputDesktop(0, FALSE, access);
+        if (!_input)
+            _input = OpenDesktopW(L"Winlogon", 0, FALSE, access);
+        if (_input && !SetThreadDesktop(_input))
+        {
+            CloseDesktop(_input);
+            _input = nullptr;
+        }
+    }
 
-struct UnlockFileStamp
-{
-    FILETIME warn;
-    FILETIME req;
-    FILETIME hint;
+    ~InputDesktopAttachment()
+    {
+        if (!_input) return;
+        SetThreadDesktop(_original);
+        CloseDesktop(_input);
+    }
+
+    InputDesktopAttachment(const InputDesktopAttachment&) = delete;
+    InputDesktopAttachment& operator=(const InputDesktopAttachment&) = delete;
+
+    bool Attached() const { return _input != nullptr; }
+
+private:
+    HDESK _original;
+    HDESK _input = nullptr;
 };
-
-static FILETIME FileWriteTime(const wchar_t* path)
-{
-    WIN32_FILE_ATTRIBUTE_DATA info;
-    FILETIME stamp = {};
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info))
-        return stamp;
-    return info.ftLastWriteTime;
-}
-
-static bool FileTimeChanged(const FILETIME& before, const FILETIME& after)
-{
-    return before.dwLowDateTime != after.dwLowDateTime || before.dwHighDateTime != after.dwHighDateTime;
-}
-
-static UnlockFileStamp CurrentUnlockStamps()
-{
-    UnlockFileStamp stamp;
-    stamp.warn = FileWriteTime(Paths().warning.c_str());
-    stamp.req = FileWriteTime(Paths().request.c_str());
-    stamp.hint = FileWriteTime(Paths().hint.c_str());
-    return stamp;
-}
 
 struct SignInOptionsMatch
 {
@@ -539,10 +519,11 @@ static BOOL CALLBACK EnumProcessWindows(HWND hwnd, LPARAM lp)
     return TRUE;
 }
 
-static void AttachInputDesktop();
-
 static bool ExpandSignInOptions()
 {
+    InputDesktopAttachment desktop;
+    if (!desktop.Attached()) return false;
+
     HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     bool uninit = init == S_OK;
 
@@ -555,7 +536,6 @@ static bool ExpandSignInOptions()
         return false;
     }
 
-    AttachInputDesktop();
     ProcessWindows windows = {};
     EnumWindows(EnumProcessWindows, (LPARAM)&windows);
     bool done = false;
@@ -579,18 +559,6 @@ static bool ExpandSignInOptions()
     automation->Release();
     if (uninit) CoUninitialize();
     return done;
-}
-
-static void AttachInputDesktop()
-{
-    HDESK input = OpenInputDesktop(0, FALSE,
-        DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_ALL);
-    if (!input)
-        input = OpenDesktopW(L"Winlogon", 0, FALSE,
-            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_ALL);
-    if (!input) return;
-    SetThreadDesktop(input);
-    CloseDesktop(input);
 }
 
 static void SendAbsMouse(int x, int y, DWORD extraFlags)
@@ -635,9 +603,10 @@ static BOOL CALLBACK EnumLockWnd(HWND hwnd, LPARAM lp)
     return TRUE;
 }
 
-static void DismissLockWallpaper()
+static void DismissLockWallpaper(HANDLE stop)
 {
-    AttachInputDesktop();
+    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return;
+    InputDesktopAttachment desktop;
 
     HWND lockWnd = nullptr;
     EnumWindows(EnumLockWnd, (LPARAM)&lockWnd);
@@ -653,15 +622,18 @@ static void DismissLockWallpaper()
     if (h <= 0) h = 1080;
     int x = w / 2;
 
-    SendAbsMouse(x, h - 30, MOUSEEVENTF_LEFTDOWN);
-    Sleep(20);
-    for (int i = 1; i <= 10; i++)
+    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return;
+    int y = h - 30;
+    SendAbsMouse(x, y, MOUSEEVENTF_LEFTDOWN);
+    bool stopped = WaitForSingleObject(stop, 20) != WAIT_TIMEOUT;
+    for (int i = 1; i <= 10 && !stopped; i++)
     {
-        SendAbsMouse(x, h - 30 - i * (h / 12), 0);
-        Sleep(12);
+        y = h - 30 - i * (h / 12);
+        SendAbsMouse(x, y, 0);
+        stopped = WaitForSingleObject(stop, 12) != WAIT_TIMEOUT;
     }
-    SendAbsMouse(x, 40, MOUSEEVENTF_LEFTUP);
-    Sleep(30);
+    SendAbsMouse(x, stopped ? y : 40, MOUSEEVENTF_LEFTUP);
+    if (stopped || WaitForSingleObject(stop, 30) != WAIT_TIMEOUT) return;
     SendAbsMouse(x, h / 2, 0);
     SendAbsMouse(x, h / 2, MOUSEEVENTF_LEFTDOWN);
     SendAbsMouse(x, h / 2, MOUSEEVENTF_LEFTUP);
@@ -677,9 +649,10 @@ static void PulseUnlock()
     CloseHandle(h);
 }
 
-static bool WriteTextFile(const wchar_t* path, const char* text)
+static bool WriteTextFile(const wchar_t* path, const char* text,
+    DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE)
 {
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, sharing,
         nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
@@ -687,6 +660,18 @@ static bool WriteTextFile(const wchar_t* path, const char* text)
     bool ok = WriteFile(h, text, size, &written, nullptr) && written == size;
     CloseHandle(h);
     return ok;
+}
+
+static bool WriteClickHint(const char* hint)
+{
+    // Match the managed writer's exclusive write access to the pending hint.
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        if (WriteTextFile(Paths().hint.c_str(), hint, FILE_SHARE_READ)) return true;
+        if (GetLastError() != ERROR_SHARING_VIOLATION) return false;
+        Sleep(10);
+    }
+    return false;
 }
 
 static void WriteResult(unsigned long long token, const char* status)
@@ -700,12 +685,24 @@ static void WriteResult(unsigned long long token, const char* status)
 
 static int HintCode()
 {
-    char raw[32] = {};
+    char raw[96] = {};
     if (!ReadUtf8File(Paths().hint.c_str(), raw, sizeof(raw))) return 0;
     if (strcmp(raw, "away") == 0) return 1;
     if (strcmp(raw, "fail") == 0) return 2;
-    if (strcmp(raw, "waiting") == 0) return 3;
-    if (strcmp(raw, "timeout") == 0) return 4;
+    // Older pending hints do not have a start time and cannot outlive the old component.
+    if (strcmp(raw, "waiting") == 0 || strcmp(raw, "timeout") == 0) return 4;
+    constexpr char prefix[] = "waiting|";
+    constexpr size_t prefixLength = sizeof(prefix) - 1;
+    if (strncmp(raw, prefix, prefixLength) == 0)
+    {
+        ULONGLONG started = 0;
+        auto end = strchr(raw + prefixLength, '|');
+        if (!end) end = raw + strlen(raw);
+        auto parsed = std::from_chars(raw + prefixLength, end, started);
+        if (parsed.ec != std::errc() || parsed.ptr != end) return 0;
+        const auto now = GetTickCount64();
+        return started <= now && now - started < 25000 ? 3 : 4;
+    }
     return 0;
 }
 
@@ -725,12 +722,18 @@ static bool WriteNowFile()
 {
     // 只有物理控制台上的点击才向后台申请；不在远程锁屏触发本机蓝牙登录。
     if (CurrentSessionId() != WTSGetActiveConsoleSessionId()) return false;
-    char line[32] = {};
-    sprintf_s(line, "%llu", NowDotNetTicks());
-    WriteTextFile(Paths().hint.c_str(), "waiting");
+    GUID click;
+    wchar_t clickId[39] = {};
+    if (FAILED(CoCreateGuid(&click)) || !StringFromGUID2(click, clickId, ARRAYSIZE(clickId)))
+        return false;
+    char line[96] = {};
+    sprintf_s(line, "%llu|%ls", NowDotNetTicks(), clickId);
+    char waiting[96] = {};
+    sprintf_s(waiting, "waiting|%llu|%ls", GetTickCount64(), clickId);
+    if (!WriteClickHint(waiting)) return false;
     if (!WriteTextFile(Paths().now.c_str(), line))
     {
-        WriteTextFile(Paths().hint.c_str(), "fail");
+        WriteClickHint("fail");
         return false;
     }
     PulseUnlock();
@@ -815,7 +818,7 @@ static bool DpapiUnprotectFile(const wchar_t* path, wchar_t* domain, wchar_t* us
     {
         *p1 = 0;
         *p2 = 0;
-        // 旧凭据末尾可能还有过期的 SID，读账号时丢掉它。
+        // Keep reading credentials saved with the legacy SID suffix.
         wchar_t* p3 = wcschr(p2 + 1, L'\n');
         if (p3) *p3 = 0;
         valid = p1[1] && p2[1] &&
@@ -859,7 +862,8 @@ static std::wstring FindAccountSid(ICredentialProviderUserArray* users, DWORD co
             return listedSids.back();
     }
 
-    // 登录名可能是用户列表里那个名字的别名，只接受本屏列出来的 SID。
+    // A qualified login name can be an alias for the name in the user array.
+    // Only use its resolved SID if that SID is offered by this LogonUI.
     BYTE accountSid[SECURITY_MAX_SID_SIZE] = {};
     DWORD sidSize = sizeof(accountSid);
     wchar_t domain[256] = {};
@@ -983,13 +987,9 @@ public:
             swprintf_s(title, L"即将解锁  %d 秒", remain);
         else
             StringCchCopyW(title, 96, L"蓝牙解锁");
-        _events->SetFieldString(this, FID_TITLE, title);
         const wchar_t* hint = HintText();
-        if (hint)
-            _events->SetFieldString(this, FID_SUBTITLE, hint);
-        else
-            _events->SetFieldString(this, FID_SUBTITLE,
-                warn ? L"点下面「取消本次解锁」可停止" : L"点「点击解锁」，设备在旁边即可解开");
+        SetStatusText(title, hint ? hint :
+            (warn ? L"点下面「取消本次解锁」可停止" : L"点「点击解锁」，设备在旁边即可解开"));
     }
 
     IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv)
@@ -1014,9 +1014,9 @@ public:
 
     IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents* ev)
     {
+        if (ev) ev->AddRef();
         SafeRelease((IUnknown**)&_events);
         _events = ev;
-        if (_events) _events->AddRef();
         return S_OK;
     }
     IFACEMETHODIMP UnAdvise()
@@ -1082,7 +1082,7 @@ public:
         if (!phbmp) return E_INVALIDARG;
         *phbmp = nullptr;
         if (fid != FID_TILE) return E_NOTIMPL;
-        *phbmp = CopyTileBitmap();
+        *phbmp = CreateTileBitmap();
         return *phbmp ? S_OK : E_OUTOFMEMORY;
     }
     IFACEMETHODIMP GetCheckboxValue(DWORD, BOOL*, LPWSTR*) { return E_NOTIMPL; }
@@ -1098,21 +1098,14 @@ public:
         {
             bool requested = WriteNowFile();
             ProvLog(requested ? "user requested console click unlock" : "click unlock rejected: not console or write failed");
-            if (_events)
-            {
-                _events->SetFieldString(this, FID_TITLE, L"蓝牙解锁");
-                _events->SetFieldString(this, FID_SUBTITLE, requested ? L"正在确认设备" : L"请在本机锁屏上使用蓝牙解锁，并确认组件已正确安装");
-            }
+            if (requested) RefreshWarnUi();
+            else SetStatusText(L"蓝牙解锁", L"请在本机锁屏上使用蓝牙解锁，并确认组件已正确安装");
             return S_OK;
         }
         if (fid != FID_CANCEL) return E_NOTIMPL;
         WriteCancelFile();
         ProvLog("user cancelled pending unlock");
-        if (_events)
-        {
-            _events->SetFieldString(this, FID_TITLE, L"已取消本次解锁");
-            _events->SetFieldString(this, FID_SUBTITLE, L"设备离开后再靠近才会再次解锁");
-        }
+        SetStatusText(L"已取消本次解锁", L"设备离开后再靠近才会再次解锁");
         return S_OK;
     }
 
@@ -1195,7 +1188,6 @@ public:
         _requestToken = 0;
         if (status != 0)
         {
-            WriteTextFile(Paths().hint.c_str(), "fail");
             SHStrDupW(L"Windows 拒绝登录，请检查保存的账号密码。", ppsz);
             *icon = CPSI_ERROR;
             ProvLog("ReportResult: logon failed");
@@ -1216,6 +1208,17 @@ public:
     }
 
 private:
+    void SetStatusText(const wchar_t* title, const wchar_t* subtitle)
+    {
+        auto* events = _events;
+        if (!events) return;
+        events->AddRef();
+        events->SetFieldString(this, FID_TITLE, title);
+        if (_events == events)
+            events->SetFieldString(this, FID_SUBTITLE, subtitle);
+        events->Release();
+    }
+
     LONG _ref;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
     ICredentialProviderCredentialEvents* _events;
@@ -1228,8 +1231,7 @@ private:
 class UnlockProvider : public ICredentialProvider, public ICredentialProviderSetUserArray
 {
 public:
-    UnlockProvider() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _upAdvise(0),
-        _cred(nullptr), _stop(nullptr), _thread(nullptr), _warnActive(false), _lastRemain(-1), _hintCode(0)
+    UnlockProvider() : _ref(1), _cpus(CPUS_INVALID), _events(nullptr), _upAdvise(0), _cred(nullptr)
     {
         InterlockedIncrement(&g_dllRef);
     }
@@ -1279,12 +1281,18 @@ public:
 
     IFACEMETHODIMP Advise(ICredentialProviderEvents* ev, UINT_PTR up)
     {
-        SafeRelease((IUnknown**)&_events);
+        if (ev) ev->AddRef();
+        UnAdvise();
         _events = ev;
-        if (_events) _events->AddRef();
         _upAdvise = up;
-        StartWatcher();
-        return S_OK;
+        if (!_events) return S_OK;
+        HRESULT hr = StartWatcher();
+        if (FAILED(hr))
+        {
+            UnAdvise();
+            ProvLog("failed to start lock-screen monitoring");
+        }
+        return hr;
     }
     IFACEMETHODIMP UnAdvise()
     {
@@ -1375,42 +1383,178 @@ public:
     }
 
 private:
-    void StartWatcher()
+    enum : UINT { WatcherMessage = WM_APP + 1 };
+    enum : LPARAM { RefreshFields = 1, Reenumerate = 2 };
+
+    struct WatcherContext
     {
-        StopWatcher();
-        _stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        _thread = CreateThread(nullptr, 0, WatcherThread, this, 0, nullptr);
+        HWND window;
+        UINT_PTR generation;
+        HANDLE stop = nullptr;
+        HMODULE module = nullptr;
+
+        ~WatcherContext()
+        {
+            if (stop) CloseHandle(stop);
+        }
+
+        bool IsStopping() const { return WaitForSingleObject(stop, 0) != WAIT_TIMEOUT; }
+
+        void Post(LPARAM changes) const
+        {
+            if (!IsStopping())
+                PostMessageW(window, WatcherMessage, generation, changes);
+        }
+    };
+
+    static HRESULT LastWin32Failure()
+    {
+        const DWORD error = GetLastError();
+        return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
     }
+
+    HRESULT StartWatcher()
+    {
+        _watchWindow = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        if (!_watchWindow) return LastWin32Failure();
+        if (!SetWindowSubclass(_watchWindow, WatcherWindowProc, 1, reinterpret_cast<DWORD_PTR>(this)))
+            return E_FAIL;
+
+        _stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!_stop) return LastWin32Failure();
+
+        static LONG64 generation = 0;
+        _watchGeneration = static_cast<UINT_PTR>(InterlockedIncrement64(&generation));
+        auto state = std::unique_ptr<WatcherContext>(new (std::nothrow) WatcherContext{ _watchWindow, _watchGeneration });
+        if (!state) return E_OUTOFMEMORY;
+        auto process = GetCurrentProcess();
+        if (!DuplicateHandle(process, _stop, process, &state->stop, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            return LastWin32Failure();
+
+        // The worker owns its signal and module reference until it stops.
+        if (g_hModule && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(g_hModule), &state->module))
+            return LastWin32Failure();
+
+        auto* workerState = state.release();
+        HANDLE thread = CreateThread(nullptr, 0, WatcherThread, workerState, 0, nullptr);
+        if (!thread)
+        {
+            HRESULT hr = LastWin32Failure();
+            if (workerState->module) FreeLibrary(workerState->module);
+            delete workerState;
+            return hr;
+        }
+        CloseHandle(thread);
+        return S_OK;
+    }
+
     void StopWatcher()
     {
-        if (_stop) SetEvent(_stop);
-        if (_thread)
+        _watchGeneration = 0;
+        auto window = _watchWindow;
+        _watchWindow = nullptr;
+        if (_stop)
         {
-            WaitForSingleObject(_thread, 2000);
-            CloseHandle(_thread);
-            _thread = nullptr;
+            SetEvent(_stop);
+            CloseHandle(_stop);
+            _stop = nullptr;
         }
-        if (_stop) { CloseHandle(_stop); _stop = nullptr; }
+        if (window)
+        {
+            RemoveWindowSubclass(window, WatcherWindowProc, 1);
+            DestroyWindow(window);
+        }
+    }
+
+    static LRESULT CALLBACK WatcherWindowProc(HWND window, UINT message, WPARAM generation, LPARAM changes,
+        UINT_PTR, DWORD_PTR data)
+    {
+        if (message != WatcherMessage)
+            return DefSubclassProc(window, message, generation, changes);
+
+        auto* self = reinterpret_cast<UnlockProvider*>(data);
+        if (self->_watchWindow != window || self->_watchGeneration != generation)
+            return 0;
+
+        // A Windows callback can re-enter UnAdvise or replace the credential.
+        self->AddRef();
+        if ((changes & Reenumerate) && self->_events)
+        {
+            auto* events = self->_events;
+            events->AddRef();
+            events->CredentialsChanged(self->_upAdvise);
+            events->Release();
+        }
+        if ((changes & RefreshFields) && self->_watchWindow == window &&
+            self->_watchGeneration == generation && self->_cred)
+        {
+            auto* credential = self->_cred;
+            credential->AddRef();
+            credential->RefreshWarnUi();
+            credential->Release();
+        }
+        self->Release();
+        return 0;
     }
 
     static DWORD WINAPI WatcherThread(LPVOID param)
     {
-        auto* self = (UnlockProvider*)param;
+        std::unique_ptr<WatcherContext> state(static_cast<WatcherContext*>(param));
         HANDLE pulse = CreatePulseEvent();
-        HANDLE waits[2] = { self->_stop, pulse };
-        ULONGLONG waitingSince = 0;
-        unsigned long long warnExpiry = 0;
-        unsigned long long reqToken = 0;
-        int seenHint = 0;
-        UnlockFileStamp stamps = {};
-        bool stampsReady = false;
+        HANDLE waits[2] = { state->stop, pulse };
+        bool warnActive = false;
+        int lastRemain = -1;
+        int lastHintCode = 0;
         UnlockNotifyState notifyState = {};
         bool signInReady = false;
         int signInTries = 0;
         while (true)
         {
-            // 登录界面刚出来时图标在「登录选项」后面，展开一次后密码和蓝牙解锁图标直接可见。
-            if (!signInReady && signInTries < 8)
+            DWORD wait = WaitForMultipleObjects(pulse ? 2 : 1, waits, FALSE, 400);
+            if (wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0 + 1)
+            {
+                if (wait == WAIT_FAILED) ProvLog("lock-screen monitor wait failed");
+                break;
+            }
+
+            int remain = 0;
+            bool warn = GetWarnRemain(&remain);
+            bool warningStarted = warn && !warnActive;
+            bool refresh = warn != warnActive || (warn && remain != lastRemain);
+            warnActive = warn;
+            lastRemain = remain;
+
+            int hintCode = HintCode();
+            refresh = refresh || hintCode != lastHintCode;
+            lastHintCode = hintCode;
+            if (refresh)
+                state->Post(RefreshFields | (warningStarted ? Reenumerate : 0));
+
+            if (warningStarted && !state->IsStopping())
+            {
+                DismissLockWallpaper(state->stop);
+                ProvLog("pending unlock, show countdown");
+            }
+
+            unsigned long long request = 0;
+            if (!state->IsStopping())
+                IsUnlockRequested(&request);
+            ULONGLONG nowTick = GetTickCount64();
+            UnlockNotifyDecision decision = DecideUnlockNotify(notifyState, nowTick, request);
+            if (decision.swipe)
+                DismissLockWallpaper(state->stop);
+            bool notified = false;
+            if (decision.notify && !state->IsStopping())
+            {
+                if (request != notifyState.notifiedToken)
+                    ProvLog("CredentialsChanged");
+                state->Post(Reenumerate);
+                notified = true;
+            }
+            CommitUnlockNotify(&notifyState, nowTick, request, decision, notified);
+
+            if (!signInReady && signInTries < 8 && request == 0 && !state->IsStopping())
             {
                 signInTries++;
                 signInReady = ExpandSignInOptions();
@@ -1419,88 +1563,11 @@ private:
                 else if (signInTries == 8)
                     ProvLog("sign-in options not found");
             }
-
-            // 倒计时对齐到下一秒；空闲 1 秒兜底。事件是全局自动复位，另一个 LogonUI 可能收不到 Pulse。
-            int cachedRemain = RemainFromExpiry(warnExpiry);
-            DWORD timeout = cachedRemain > 0 ? NextWarnWaitMs(warnExpiry) : kIdlePollMs;
-            DWORD w = WaitForMultipleObjects(pulse ? 2 : 1, waits, FALSE, timeout);
-            if (w == WAIT_OBJECT_0) break;
-
-            bool pulsed = pulse && w == WAIT_OBJECT_0 + 1;
-            UnlockFileStamp nowStamps = CurrentUnlockStamps();
-            bool readWarn = pulsed || !stampsReady || FileTimeChanged(stamps.warn, nowStamps.warn);
-            bool readReq = pulsed || !stampsReady || FileTimeChanged(stamps.req, nowStamps.req);
-            bool readHint = pulsed || !stampsReady || FileTimeChanged(stamps.hint, nowStamps.hint);
-            stamps = nowStamps;
-            stampsReady = true;
-
-            if (readWarn)
-                warnExpiry = ReadWarnExpiry();
-            int remain = RemainFromExpiry(warnExpiry);
-            bool warn = remain > 0;
-            if (readReq)
-                reqToken = ReadRequestToken();
-            if (readHint)
-                seenHint = HintCode();
-
-            if (warn && !self->_warnActive)
-            {
-                self->_warnActive = true;
-                if (self->_events)
-                    self->_events->CredentialsChanged(self->_upAdvise);
-                if (self->_cred)
-                    self->_cred->RefreshWarnUi();
-                // 只滑一次，把锁屏壁纸划开，倒计时磁贴才能看见。
-                DismissLockWallpaper();
-                ProvLog("pending unlock, show countdown");
-            }
-            else if (warn)
-            {
-                if (self->_cred && remain != self->_lastRemain)
-                    self->_cred->RefreshWarnUi();
-            }
-            else if (!warn && self->_warnActive)
-            {
-                self->_warnActive = false;
-                if (self->_cred)
-                    self->_cred->RefreshWarnUi();
-            }
-
-            int hintCode = seenHint;
-            if (hintCode == 3)
-            {
-                if (!waitingSince) waitingSince = GetTickCount64();
-                if (GetTickCount64() - waitingSince >= 25000)
-                {
-                    WriteTextFile(Paths().hint.c_str(), "timeout");
-                    hintCode = 4;
-                    seenHint = 4;
-                }
-            }
-            else waitingSince = 0;
-            if (self->_cred && hintCode != self->_hintCode)
-            {
-                self->_hintCode = hintCode;
-                self->_cred->RefreshWarnUi();
-            }
-
-            self->_lastRemain = remain;
-
-            ULONGLONG nowTick = GetTickCount64();
-            UnlockNotifyDecision decision = DecideUnlockNotify(notifyState, nowTick, reqToken);
-            if (decision.swipe)
-                DismissLockWallpaper();
-            bool notified = false;
-            if (decision.notify && self->_events)
-            {
-                if (reqToken != notifyState.notifiedToken)
-                    ProvLog("CredentialsChanged");
-                self->_events->CredentialsChanged(self->_upAdvise);
-                notified = true;
-            }
-            CommitUnlockNotify(&notifyState, nowTick, reqToken, decision, notified);
         }
         if (pulse) CloseHandle(pulse);
+        HMODULE module = state->module;
+        state.reset();
+        if (module) FreeLibraryAndExitThread(module, 0);
         return 0;
     }
 
@@ -1509,14 +1576,12 @@ private:
     ICredentialProviderEvents* _events;
     UINT_PTR _upAdvise;
     UnlockCredential* _cred;
-    HANDLE _stop;
-    HANDLE _thread;
+    HANDLE _stop = nullptr;
+    HWND _watchWindow = nullptr;
+    UINT_PTR _watchGeneration = 0;
     std::wstring _userSid;
     std::wstring _account;
     bool _accountAvailable = true;
-    bool _warnActive;
-    int _lastRemain;
-    int _hintCode;
 };
 
 class ClassFactory : public IClassFactory

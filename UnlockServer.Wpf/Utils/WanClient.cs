@@ -1,18 +1,28 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace UnlockServer
 {
     /// <summary>
-    /// 本机锁屏和会话状态。
+    /// 远程解锁客户端
     /// </summary>
     internal class WanClient
     {
+        private static readonly object ConfigLock = new object();
+        private static (string Host, int Port, string Username, string Password) _config = ("127.0.0.1", -1, "", "");
+
+        private static (string Host, int Port, string Username, string Password) GetConfig()
+        {
+            lock (ConfigLock) return _config;
+        }
+
         #region Win32 API
 
-        [DllImport("user32.dll")]
-        private static extern void LockWorkStation();
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool LockWorkStation();
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
@@ -136,14 +146,124 @@ namespace UnlockServer
         #endregion
 
         /// <summary>
+        /// 检查配置是否有效
+        /// </summary>
+        public static bool isConfigVal()
+        {
+            var config = GetConfig();
+            return IsRemoteUnlockConfigured(config.Host, config.Port, config.Username, config.Password);
+        }
+
+        internal static bool IsRemoteUnlockConfigured(string host, int port, string username, string password) =>
+            port > 0 && !string.IsNullOrEmpty(host) &&
+            !string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(password);
+
+        /// <summary>
+        /// 仅探测解锁服务端口是否可连，不发送凭据。
+        /// </summary>
+        public static bool TestServer(out string message)
+        {
+            try
+            {
+                reloadConfig();
+                var (ip, port, _, _) = GetConfig();
+                if (string.IsNullOrEmpty(ip) || port <= 0)
+                {
+                    message = "请先填写服务器地址和端口";
+                    return false;
+                }
+
+                using (var client = new System.Net.Sockets.TcpClient())
+                {
+                    var ar = client.BeginConnect(ip, port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(2000))
+                    {
+                        message = $"无法连接 {ip}:{port}，请先启动远程解锁服务";
+                        return false;
+                    }
+                    client.EndConnect(ar);
+                }
+
+                message = $"已连接到 {ip}:{port}";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                message = $"连接失败: {ex.Message}";
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 重新加载配置
+        /// </summary>
+        public static void reloadConfig()
+        {
+            try
+            {
+                var previous = GetConfig();
+                var ip = OperateIniFile.ReadSafeString("setting", "ip", previous.Host);
+                var port = int.Parse(OperateIniFile.ReadSafeString("setting", "pt", "2084"));
+                var username = OperateIniFile.ReadSafeString("setting", "us", "");
+                var password = OperateIniFile.ReadSafeString("setting", "pd", "");
+                lock (ConfigLock) _config = (ip, port, username, password);
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"重新加载配置失败: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 解锁电脑
+        /// </summary>
+        public static bool UnlockPc(CancellationToken cancellation = default)
+        {
+            try
+            {
+                var config = GetConfig();
+                if (string.IsNullOrEmpty(config.Host) || config.Port <= 0 ||
+                    string.IsNullOrEmpty(config.Username) || string.IsNullOrEmpty(config.Password))
+                {
+                    return false;
+                }
+                return UnlockPc(config.Host, config.Port, config.Username, config.Password, cancellation);
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"解锁电脑失败: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 解锁电脑（带参数）
+        /// </summary>
+        public static bool UnlockPc(string ip, int port, string username, string pwd, CancellationToken cancellation = default)
+        {
+            try
+            {
+                var data = RemoteUnlockPayload.Serialize(username, pwd);
+                return SslTcpClient.RunClient(ip, port, data, cancellation);
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"解锁电脑失败: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
         /// 锁定电脑
         /// </summary>
-        public static void LockPc()
+        public static bool LockPc()
         {
 #if DEBUG
             LogHelper.WriteLine("调用锁定设备功能");
 #endif
-            LockWorkStation();
+            if (LockWorkStation()) return true;
+            LogHelper.WriteLine($"Windows 未接受锁屏请求，错误码: {Marshal.GetLastWin32Error()}");
+            return false;
         }
 
         /// <summary>
@@ -151,11 +271,8 @@ namespace UnlockServer
         /// </summary>
         public static uint CurrentSessionId => (uint)Process.GetCurrentProcess().SessionId;
 
-        public static bool IsSessionLocked() => QuerySessionLocked(CurrentSessionId) ?? false;
+        public static bool IsSessionLocked() => QueryCurrentSessionLocked() ?? false;
 
-        /// <summary>
-        /// 本次登录是否还在启动宽限内。查不到登录时间时返回 false，避免把 Win+L 当成系统锁屏。
-        /// </summary>
         public static bool IsRecentLogon(int seconds)
         {
             var age = QueryLogonAgeSeconds();
@@ -184,6 +301,8 @@ namespace UnlockServer
                 if (buffer != IntPtr.Zero) WTSFreeMemory(buffer);
             }
         }
+
+        internal static bool? QueryCurrentSessionLocked() => QuerySessionLocked(CurrentSessionId);
 
         internal static bool? QuerySessionLocked(uint sessionId)
         {
