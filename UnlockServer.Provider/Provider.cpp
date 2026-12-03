@@ -11,7 +11,6 @@
 #include <strsafe.h>
 #include <shlguid.h>
 #include <shlwapi.h>
-#include <UIAutomation.h>
 #include <algorithm>
 #include <charconv>
 #include <climits>
@@ -32,7 +31,6 @@
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
-#pragma comment(lib, "uiautomationcore.lib")
 
 static HMODULE g_hModule = nullptr;
 static LONG g_dllRef = 0;
@@ -215,53 +213,6 @@ static unsigned long long NowDotNetTicks()
     return now.QuadPart + epochDiff;
 }
 
-static const ULONGLONG kNotifyRetryMs = 2000;
-
-struct UnlockNotifyDecision
-{
-    bool swipe;
-    bool notify;
-};
-
-struct UnlockNotifyState
-{
-    unsigned long long swipedToken;
-    unsigned long long notifiedToken;
-    ULONGLONG lastNotifyTick;
-};
-
-// 新令牌上滑并立刻通知；同一令牌不再上滑，请求还在时最多每 2 秒再通知一次。
-static UnlockNotifyDecision DecideUnlockNotify(const UnlockNotifyState& state, ULONGLONG nowTick, unsigned long long token)
-{
-    UnlockNotifyDecision decision = {};
-    if (token == 0) return decision;
-    if (token != state.swipedToken)
-        decision.swipe = true;
-    if (token != state.notifiedToken || nowTick - state.lastNotifyTick >= kNotifyRetryMs)
-        decision.notify = true;
-    return decision;
-}
-
-static void CommitUnlockNotify(UnlockNotifyState* state, ULONGLONG nowTick, unsigned long long token,
-    const UnlockNotifyDecision& decision, bool notified)
-{
-    if (!state) return;
-    if (token == 0)
-    {
-        state->swipedToken = 0;
-        state->notifiedToken = 0;
-        state->lastNotifyTick = 0;
-        return;
-    }
-    if (decision.swipe)
-        state->swipedToken = token;
-    if (notified)
-    {
-        state->notifiedToken = token;
-        state->lastNotifyTick = nowTick;
-    }
-}
-
 static bool GetWarnRemain(int* seconds)
 {
     if (!seconds) return false;
@@ -327,239 +278,10 @@ public:
     InputDesktopAttachment(const InputDesktopAttachment&) = delete;
     InputDesktopAttachment& operator=(const InputDesktopAttachment&) = delete;
 
-    bool Attached() const { return _input != nullptr; }
-
 private:
     HDESK _original;
     HDESK _input = nullptr;
 };
-
-struct SignInOptionsMatch
-{
-    bool found;
-    bool showList;
-    bool hideList;
-};
-
-static bool ContainsAsciiIgnoreCase(const wchar_t* text, const wchar_t* asciiLower)
-{
-    if (!text || !asciiLower || !asciiLower[0]) return false;
-    for (const wchar_t* p = text; *p; ++p)
-    {
-        const wchar_t* needle = asciiLower;
-        const wchar_t* cursor = p;
-        while (*needle && *cursor)
-        {
-            wchar_t c = *cursor;
-            if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
-            if (c != *needle) break;
-            ++needle;
-            ++cursor;
-        }
-        if (!*needle) return true;
-    }
-    return false;
-}
-
-// Windows 11 把密码和蓝牙解锁图标收在「登录选项」链接后面。帮助文本能区分列表是收起还是已经展开。
-static SignInOptionsMatch MatchSignInOptions(const wchar_t* automationId, const wchar_t* name, const wchar_t* help)
-{
-    SignInOptionsMatch match = {};
-    const wchar_t* fields[] = { automationId, name, help };
-    for (const wchar_t* text : fields)
-    {
-        if (!text || !text[0]) continue;
-        if (wcscmp(text, L"SignInOptionsLink") == 0 || wcsstr(text, L"登录选项") != nullptr)
-            match.found = true;
-        if (wcsstr(text, L"显示可用登录选项") != nullptr)
-            match.showList = true;
-        if (wcsstr(text, L"隐藏可用登录选项") != nullptr)
-            match.hideList = true;
-        if (ContainsAsciiIgnoreCase(text, L"sign-in options") || ContainsAsciiIgnoreCase(text, L"sign in options"))
-            match.found = true;
-        if (ContainsAsciiIgnoreCase(text, L"show the available sign-in"))
-            match.showList = true;
-        if (ContainsAsciiIgnoreCase(text, L"hide the available sign-in"))
-            match.hideList = true;
-    }
-    if (match.showList || match.hideList)
-        match.found = true;
-    return match;
-}
-
-static void ReadUiaText(IUIAutomationElement* element, PROPERTYID id, wchar_t* buf, int cch)
-{
-    buf[0] = 0;
-    VARIANT value;
-    VariantInit(&value);
-    if (SUCCEEDED(element->GetCurrentPropertyValue(id, &value)) && value.vt == VT_BSTR && value.bstrVal)
-        StringCchCopyW(buf, cch, value.bstrVal);
-    VariantClear(&value);
-}
-
-static bool TryExpandOrToggle(IUIAutomationElement* element, bool allowInvoke)
-{
-    IUnknown* unknown = nullptr;
-    if (SUCCEEDED(element->GetCurrentPattern(UIA_ExpandCollapsePatternId, &unknown)) && unknown)
-    {
-        IUIAutomationExpandCollapsePattern* pattern = nullptr;
-        unknown->QueryInterface(IID_IUIAutomationExpandCollapsePattern, (void**)&pattern);
-        unknown->Release();
-        if (!pattern) return false;
-        ExpandCollapseState state = ExpandCollapseState_LeafNode;
-        pattern->get_CurrentExpandCollapseState(&state);
-        HRESULT hr = S_OK;
-        if (state == ExpandCollapseState_Collapsed)
-            hr = pattern->Expand();
-        pattern->Release();
-        return state != ExpandCollapseState_LeafNode && SUCCEEDED(hr);
-    }
-
-    if (SUCCEEDED(element->GetCurrentPattern(UIA_TogglePatternId, &unknown)) && unknown)
-    {
-        IUIAutomationTogglePattern* pattern = nullptr;
-        unknown->QueryInterface(IID_IUIAutomationTogglePattern, (void**)&pattern);
-        unknown->Release();
-        if (!pattern) return false;
-        ToggleState state = ToggleState_Indeterminate;
-        pattern->get_CurrentToggleState(&state);
-        HRESULT hr = S_OK;
-        if (state == ToggleState_Off)
-            hr = pattern->Toggle();
-        pattern->Release();
-        return state != ToggleState_Indeterminate && SUCCEEDED(hr);
-    }
-
-    if (!allowInvoke || FAILED(element->GetCurrentPattern(UIA_InvokePatternId, &unknown)) || !unknown)
-        return false;
-    IUIAutomationInvokePattern* pattern = nullptr;
-    unknown->QueryInterface(IID_IUIAutomationInvokePattern, (void**)&pattern);
-    unknown->Release();
-    if (!pattern) return false;
-    HRESULT hr = pattern->Invoke();
-    pattern->Release();
-    return SUCCEEDED(hr);
-}
-
-static bool ExpandSignInElement(IUIAutomation* automation, IUIAutomationElement* start, const SignInOptionsMatch& match)
-{
-    if (match.hideList) return true;
-
-    IUIAutomationElement* current = start;
-    current->AddRef();
-    IUIAutomationTreeWalker* walker = nullptr;
-    automation->get_ControlViewWalker(&walker);
-    bool done = false;
-    for (int depth = 0; current && depth < 5 && !done; ++depth)
-    {
-        done = TryExpandOrToggle(current, match.showList && depth == 0);
-        if (done) break;
-        IUIAutomationElement* parent = nullptr;
-        if (!walker || FAILED(walker->GetParentElement(current, &parent)))
-            break;
-        current->Release();
-        current = parent;
-    }
-    if (current) current->Release();
-    if (walker) walker->Release();
-    return done;
-}
-
-static bool ExpandSignInOptionsUnder(IUIAutomation* automation, IUIAutomationElement* root)
-{
-    IUIAutomationCondition* condition = nullptr;
-    if (FAILED(automation->CreateTrueCondition(&condition)) || !condition)
-        return false;
-    IUIAutomationElementArray* elements = nullptr;
-    HRESULT hr = root->FindAll(TreeScope_Subtree, condition, &elements);
-    condition->Release();
-    if (FAILED(hr) || !elements)
-        return false;
-
-    int count = 0;
-    elements->get_Length(&count);
-    if (count > 400) count = 400;
-    bool done = false;
-    for (int i = 0; i < count && !done; ++i)
-    {
-        IUIAutomationElement* element = nullptr;
-        if (FAILED(elements->GetElement(i, &element)) || !element)
-            continue;
-        wchar_t automationId[128] = {};
-        wchar_t name[256] = {};
-        wchar_t help[256] = {};
-        ReadUiaText(element, UIA_AutomationIdPropertyId, automationId, 128);
-        ReadUiaText(element, UIA_NamePropertyId, name, 256);
-        ReadUiaText(element, UIA_HelpTextPropertyId, help, 256);
-        if (!help[0])
-            ReadUiaText(element, UIA_FullDescriptionPropertyId, help, 256);
-        SignInOptionsMatch match = MatchSignInOptions(automationId, name, help);
-        if (match.found)
-            done = ExpandSignInElement(automation, element, match);
-        element->Release();
-    }
-    elements->Release();
-    return done;
-}
-
-struct ProcessWindows
-{
-    HWND items[8];
-    int count;
-};
-
-static BOOL CALLBACK EnumProcessWindows(HWND hwnd, LPARAM lp)
-{
-    auto* data = (ProcessWindows*)lp;
-    if (data->count >= 8 || !IsWindowVisible(hwnd)) return TRUE;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == GetCurrentProcessId())
-        data->items[data->count++] = hwnd;
-    return TRUE;
-}
-
-static bool ExpandSignInOptions()
-{
-    InputDesktopAttachment desktop;
-    if (!desktop.Attached()) return false;
-
-    HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    bool uninit = init == S_OK;
-
-    IUIAutomation* automation = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-        IID_IUIAutomation, (void**)&automation);
-    if (FAILED(hr) || !automation)
-    {
-        if (uninit) CoUninitialize();
-        return false;
-    }
-
-    ProcessWindows windows = {};
-    EnumWindows(EnumProcessWindows, (LPARAM)&windows);
-    bool done = false;
-    for (int i = 0; i < windows.count && !done; ++i)
-    {
-        IUIAutomationElement* root = nullptr;
-        if (FAILED(automation->ElementFromHandle(windows.items[i], &root)) || !root)
-            continue;
-        done = ExpandSignInOptionsUnder(automation, root);
-        root->Release();
-    }
-    if (!done)
-    {
-        IUIAutomationElement* root = nullptr;
-        if (SUCCEEDED(automation->GetRootElement(&root)) && root)
-        {
-            done = ExpandSignInOptionsUnder(automation, root);
-            root->Release();
-        }
-    }
-    automation->Release();
-    if (uninit) CoUninitialize();
-    return done;
-}
 
 static void SendAbsMouse(int x, int y, DWORD extraFlags)
 {
@@ -1506,9 +1228,7 @@ private:
         bool warnActive = false;
         int lastRemain = -1;
         int lastHintCode = 0;
-        UnlockNotifyState notifyState = {};
-        bool signInReady = false;
-        int signInTries = 0;
+        unsigned long long lastAnimatedRequest = 0;
         while (true)
         {
             DWORD wait = WaitForMultipleObjects(pulse ? 2 : 1, waits, FALSE, 400);
@@ -1538,30 +1258,15 @@ private:
             }
 
             unsigned long long request = 0;
-            if (!state->IsStopping())
-                IsUnlockRequested(&request);
-            ULONGLONG nowTick = GetTickCount64();
-            UnlockNotifyDecision decision = DecideUnlockNotify(notifyState, nowTick, request);
-            if (decision.swipe)
-                DismissLockWallpaper(state->stop);
-            bool notified = false;
-            if (decision.notify && !state->IsStopping())
+            if (IsUnlockRequested(&request) && !state->IsStopping())
             {
-                if (request != notifyState.notifiedToken)
-                    ProvLog("CredentialsChanged");
+                if (request != lastAnimatedRequest)
+                {
+                    lastAnimatedRequest = request;
+                    DismissLockWallpaper(state->stop);
+                }
+                ProvLog("CredentialsChanged");
                 state->Post(Reenumerate);
-                notified = true;
-            }
-            CommitUnlockNotify(&notifyState, nowTick, request, decision, notified);
-
-            if (!signInReady && signInTries < 8 && request == 0 && !state->IsStopping())
-            {
-                signInTries++;
-                signInReady = ExpandSignInOptions();
-                if (signInReady)
-                    ProvLog("sign-in options visible");
-                else if (signInTries == 8)
-                    ProvLog("sign-in options not found");
             }
         }
         if (pulse) CloseHandle(pulse);

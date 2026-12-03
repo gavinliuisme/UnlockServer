@@ -1,0 +1,10 @@
+---
+description: UnlockServer.Provider 保持与上游 zixing131/UnlockServer 一致
+alwaysApply: true
+---
+
+# 凭据提供程序跟随上游
+
+`UnlockServer.Provider` 与 `tests/UnlockServer.Provider.Tests` 直接采用上游 `upstream/main`，不保留本地的通知节流、登录选项展开或其他锁屏逻辑。
+
+合并上游时，这两个目录有冲突就用上游版本。电量、自动连接和 RSSI 只改 WPF，不改凭据提供程序。
