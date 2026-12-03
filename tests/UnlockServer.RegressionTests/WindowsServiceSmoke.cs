@@ -114,6 +114,31 @@ class WindowsServiceSmoke
             Check(service.GetDeviceByAddress(phone).LastSeen > newObservation.LocalDateTime &&
                 service.GetDeviceByAddress(phone).Rssi == -101,
                 "Classic RSSI updates work without a timestamp and replace older stronger readings");
+
+            const string enumeratedPhone = "22:33:44:55:66:77";
+            var enumerated = new Dictionary<string, object>
+            {
+                [signalKey] = -61,
+                [seenKey] = DateTimeOffset.Now.AddMinutes(-2)
+            };
+            Call(service, "Upsert", enumeratedPhone, "Ace", (short)-100, "Classic", true, DateTime.MinValue);
+            Call(service, "RecordWatcherSignal", enumeratedPhone, "Classic", enumerated, true);
+            var enumeratedDevice = service.GetDeviceByAddress(enumeratedPhone);
+            Check(enumeratedDevice.Rssi == -61 && enumeratedDevice.HasRecentSignal(DateTime.Now, 8),
+                "Classic enumeration RSSI stays visible even beside an old LastSeenTime");
+            var dialog = new DeviceListViewModel(1);
+            try
+            {
+                Call(dialog, "RefreshDeviceList");
+                BluetoothDeviceModel row = null;
+                foreach (var item in dialog.Devices)
+                {
+                    if (string.Equals(item.Address, enumeratedPhone, StringComparison.OrdinalIgnoreCase))
+                        row = item;
+                }
+                Check(row != null && row.RssiDisplay == "-61 dBm", "device list shows Classic enumeration RSSI");
+            }
+            finally { dialog.Dispose(); }
             service.AddManualDevice(Address, type: 1);
             Check(service.GetDeviceByAddress(Address).Type == "Classic", "manual type agrees with cached type");
 
@@ -123,6 +148,26 @@ class WindowsServiceSmoke
             Check(service.LooksLikeScanStall(), "silent scan initially has recovery grace");
             Set(service, "_stallSince", DateTime.Now.AddSeconds(-13));
             Check(!service.LooksLikeScanStall(), "silence cannot keep absent devices present indefinitely");
+
+            var wasScanning = service.IsScanning;
+            Set(service, "<IsScanning>k__BackingField", false);
+            service.SetAutoConnectAddresses(new[] { phone });
+            var selected = (System.Collections.Generic.HashSet<string>)Get(service, "_autoConnect");
+            Check(selected.Contains(phone), "auto-connect addresses are retained");
+            var sockets = Get(service, "_classicSockets");
+            var linkType = service.GetType().GetNestedType("ClassicConnection", BindingFlags.NonPublic);
+            var link = Activator.CreateInstance(linkType, true);
+            sockets.GetType().GetMethod("set_Item").Invoke(sockets, new object[] { phone, link });
+            service.StopScan();
+            var socketsAfterStop = Get(service, "_classicSockets");
+            Check((bool)socketsAfterStop.GetType().GetMethod("ContainsKey").Invoke(socketsAfterStop, new object[] { phone })
+                && ((System.Collections.Generic.HashSet<string>)Get(service, "_autoConnect")).Contains(phone),
+                "stopping monitoring keeps the opened classic connection");
+            service.SetAutoConnectAddresses(new string[0]);
+            Check((bool)Get(service, "_classicSockets").GetType().GetMethod("ContainsKey")
+                .Invoke(Get(service, "_classicSockets"), new object[] { phone }),
+                "clearing auto-connect keeps the opened classic connection");
+            Set(service, "<IsScanning>k__BackingField", wasScanning);
 
             // Actual WinRT watcher creation on Windows; no paired connections or
             // credentials. A VM without Bluetooth may reject Start, which is caught.

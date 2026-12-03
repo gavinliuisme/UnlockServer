@@ -4,12 +4,15 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using InTheHand.Net;
 using UnlockServer.Models;
 using UnlockServer;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
+using Windows.Devices.Bluetooth.Rfcomm;
 using Windows.Devices.Enumeration;
 using Windows.Foundation.Metadata;
+using Windows.Networking.Sockets;
 using Windows.Storage.Streams;
 using InTheHand.Net.Sockets;
 
@@ -59,6 +62,34 @@ namespace UnlockServer.Services
             new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> _classicConnections =
             new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        private volatile HashSet<string> _autoConnect = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, ClassicConnection> _classicSockets =
+            new ConcurrentDictionary<string, ClassicConnection>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _connectInFlight =
+            new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, DateTime> _nextConnectAttempt =
+            new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string> _connectLog =
+            new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, Guid[]> _audioProfiles =
+            new ConcurrentDictionary<string, Guid[]>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, Guid[]> _enabledProfiles =
+            new ConcurrentDictionary<string, Guid[]>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _audioReady =
+            new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _audioSeenLink =
+            new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, DateTime> _audioDownSince =
+            new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, int> _audioFailures =
+            new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _serviceLogged =
+            new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        private int _classicStateRefreshBusy;
+        private static readonly Guid AudioSinkService = InTheHand.Net.Bluetooth.BluetoothService.AudioSink;
+        private static readonly Guid HandsfreeService = InTheHand.Net.Bluetooth.BluetoothService.Handsfree;
+        private static readonly Guid HeadsetService = InTheHand.Net.Bluetooth.BluetoothService.Headset;
+        private const int AudioConnectAttempts = 2;
         private readonly object _scanLock = new object();
         private readonly System.Timers.Timer _cleanupTimer;
         private readonly System.Timers.Timer _keepAliveTimer;
@@ -81,6 +112,8 @@ namespace UnlockServer.Services
         private const int StallHoldSeconds = 12;
         private const int RecoveryIntervalSeconds = 30;
         private const int ScanSilenceThresholdSeconds = 20;
+        private const int AutoConnectRetrySeconds = 8;
+        private const int AudioDisconnectConfirmSeconds = 3;
 
         public bool IsScanning { get; private set; }
 
@@ -166,9 +199,91 @@ namespace UnlockServer.Services
             return !string.IsNullOrEmpty(n) && IsConnected(n);
         }
 
+        public bool IsAutoConnecting(string address)
+        {
+            var n = BluetoothDiscover.NormalizeAddress(address);
+            return !string.IsNullOrEmpty(n) && _connectInFlight.ContainsKey(n);
+        }
+
+        /// <summary>
+        /// 经典设备自动连接。关掉自动连接或停止监控都不再发起新连接，已经连上的耳机保持不动。
+        /// </summary>
+        public void SetAutoConnectAddresses(IEnumerable<string> addresses)
+        {
+            string[] refresh = null;
+            lock (_scanLock)
+            {
+                var next = new HashSet<string>(
+                    (addresses ?? Enumerable.Empty<string>())
+                        .Select(BluetoothDiscover.NormalizeAddress)
+                        .Where(n => !string.IsNullOrEmpty(n)),
+                    StringComparer.OrdinalIgnoreCase);
+                var removed = _autoConnect.Where(address => !next.Contains(address)).ToArray();
+                _autoConnect = next;
+                foreach (var address in removed)
+                {
+                    _connectInFlight.TryRemove(address, out _);
+                    _nextConnectAttempt.TryRemove(address, out _);
+                    _connectLog.TryRemove(address, out _);
+                    _audioReady.TryRemove(address, out _);
+                    _audioSeenLink.TryRemove(address, out _);
+                    _audioDownSince.TryRemove(address, out _);
+                    _audioProfiles.TryRemove(address, out _);
+                    _audioFailures.TryRemove(address, out _);
+                    _serviceLogged.TryRemove(address, out _);
+                    _enabledProfiles.TryRemove(address, out _);
+                }
+                if (IsScanning && _autoConnect.Count > 0)
+                {
+                    AttachPinnedDevices();
+                    refresh = _autoConnect.ToArray();
+                }
+            }
+            if (refresh != null)
+            {
+                KickClassicConnectionRefresh(refresh);
+                ScheduleAutoConnect(refresh);
+            }
+        }
+
+        private bool IsAutoConnect(string address)
+        {
+            return !string.IsNullOrEmpty(address) && _autoConnect.Contains(address);
+        }
+
+        private bool ShouldHoldClassic(string address)
+        {
+            return IsPinned(address) || IsAutoConnect(address);
+        }
+
         private bool IsConnected(string n)
         {
             if (!IsScanning) return false;
+            if (_classicSockets.ContainsKey(n)) return true;
+            // 音频配置刚启用时，系统和枚举都会先报断开。这段时间仍算已连接，避免把耳机反复拆开。
+            if (_audioReady.ContainsKey(n)) return true;
+            return IsSystemConnected(n);
+        }
+
+        private static bool ReadConnected(BluetoothDevice device)
+        {
+            if (device == null) return false;
+            try { return device.ConnectionStatus == BluetoothConnectionStatus.Connected; }
+            catch { return false; }
+        }
+
+        private bool IsLinkDown(string address, ClassicConnection link)
+        {
+            if (_classicConnections.ContainsKey(address)) return false;
+            if (_heldClassic.TryGetValue(address, out var held))
+                return !ReadConnected(held);
+            if (link?.TemporaryDevice != null)
+                return !ReadConnected(link.TemporaryDevice);
+            return false;
+        }
+
+        private bool IsSystemConnected(string n)
+        {
             if (_heldLe.TryGetValue(n, out var le))
             {
                 try
@@ -178,7 +293,7 @@ namespace UnlockServer.Services
                 }
                 catch { }
             }
-            else if (_leConnections.ContainsKey(n)) return true;
+            if (_leConnections.ContainsKey(n)) return true;
 
             if (_heldClassic.TryGetValue(n, out var classic))
             {
@@ -189,7 +304,9 @@ namespace UnlockServer.Services
                 }
                 catch { }
             }
-            else if (_classicConnections.ContainsKey(n)) return true;
+            // 经典音频连接时，设备对象的 ConnectionStatus 经常仍是断开，
+            // Windows 设置里的「已连接」来自 Aep.IsConnected。
+            if (_classicConnections.ContainsKey(n)) return true;
             return false;
         }
 
@@ -289,6 +406,11 @@ namespace UnlockServer.Services
                 _cleanupTimer.Start();
                 _keepAliveTimer.Start();
                 LogHelper.WriteLine($"设备扫描已启动，类型: {TypeLabel(EffectiveBluetoothType)}");
+                if (_autoConnect.Count > 0)
+                {
+                    var pending = _autoConnect.ToArray();
+                    Task.Run(() => ScheduleAutoConnect(pending));
+                }
             }
         }
 
@@ -554,7 +676,10 @@ namespace UnlockServer.Services
             NoteWatcherActivity();
 
             Upsert(address, deviceInfo.Name, -100, type, GetIsPaired(deviceInfo.Properties));
-            RecordWatcherSignal(address, type, deviceInfo.Properties, classicRssiUpdated: false);
+            // Classic enumeration often includes SignalStrength and omits Bluetooth.LastSeenTime.
+            // Keep that first reading the same way an RSSI-only update is kept.
+            RecordWatcherSignal(address, type, deviceInfo.Properties,
+                classicRssiUpdated: type == "Classic" && deviceInfo.Properties.ContainsKey(SignalStrengthProperty));
             if (deviceInfo.Properties.ContainsKey(IsConnectedProperty))
                 SetWatcherConnection(address, type, GetIsConnected(deviceInfo.Properties));
         }
@@ -585,6 +710,14 @@ namespace UnlockServer.Services
             if (!TryGetRssi(properties, out var rssi) || !IsValidRssi(rssi)) return;
 
             var now = DateTime.Now;
+            if (classicRssiUpdated)
+            {
+                // This event itself reported signal strength. Classic drivers often omit
+                // Bluetooth.LastSeenTime or leave an older cached value beside the new RSSI.
+                Upsert(address, null, rssi, type, false, now);
+                return;
+            }
+
             if (properties.TryGetValue(LastSeenProperty, out var value) && value is DateTimeOffset lastSeen &&
                 lastSeen != DateTimeOffset.MinValue)
             {
@@ -592,11 +725,6 @@ namespace UnlockServer.Services
                 var observedAt = lastSeen.LocalDateTime;
                 if (observedAt <= now)
                     Upsert(address, null, rssi, type, false, observedAt);
-            }
-            else if (classicRssiUpdated)
-            {
-                // Retain support for Classic drivers that only report RSSI updates.
-                Upsert(address, null, rssi, type, false, now);
             }
         }
 
@@ -651,6 +779,7 @@ namespace UnlockServer.Services
         private void KeepAliveTimer_Elapsed(object sender, System.Timers.ElapsedEventArgs e)
         {
             // Avoid overlapping timer callbacks when a driver is slow.
+            string[] autoConnect = null;
             if (!Monitor.TryEnter(_scanLock)) return;
             try
             {
@@ -672,11 +801,19 @@ namespace UnlockServer.Services
                     RestartAdvertisementWatcher("stopped or no advertisements");
                 if (_pinnedAttachGeneration != _scanGeneration &&
                     (DateTime.Now - _lastPinnedAttach).TotalSeconds >= RecoveryIntervalSeconds &&
-                    _pinned.Any(address => !_heldLe.ContainsKey(address) && !_heldClassic.ContainsKey(address)))
+                    _pinned.Concat(_autoConnect).Any(address =>
+                        !_heldLe.ContainsKey(address) && !_heldClassic.ContainsKey(address)))
                     AttachPinnedDevices();
+                if (_autoConnect.Count > 0)
+                    autoConnect = _autoConnect.ToArray();
             }
             catch (Exception ex) { LogHelper.WriteLine($"蓝牙扫描恢复失败: {ex.Message}"); }
             finally { Monitor.Exit(_scanLock); }
+            if (autoConnect != null)
+            {
+                ScheduleAutoConnect(autoConnect);
+                KickClassicConnectionRefresh(autoConnect);
+            }
         }
 
         private static bool WatcherStopped(DeviceWatcher watcher)
@@ -693,7 +830,7 @@ namespace UnlockServer.Services
 
         private void AttachPinnedDevices()
         {
-            if (!IsScanning || _isDisposed || _pinned.Count == 0) return;
+            if (!IsScanning || _isDisposed || (_pinned.Count == 0 && _autoConnect.Count == 0)) return;
             var generation = _scanGeneration;
             if (_pinnedAttachGeneration == generation)
             {
@@ -770,13 +907,21 @@ namespace UnlockServer.Services
         private async Task AttachPairedClassicAsync(int generation)
         {
             var found = await DeviceInformation.FindAllAsync(
-                BluetoothDevice.GetDeviceSelectorFromPairingState(true), new[] { DeviceAddressProperty })
+                BluetoothDevice.GetDeviceSelectorFromPairingState(true),
+                new[] { DeviceAddressProperty, IsConnectedProperty })
                 .AsTask().ConfigureAwait(false);
             foreach (var info in found)
             {
                 if (generation != _scanGeneration) return;
                 var address = GetAddressFromDeviceInfo(info);
-                if (!IsPinned(address) || _heldClassic.ContainsKey(address)) continue;
+                if (IsAutoConnect(address))
+                {
+                    bool? aep = info.Properties != null && info.Properties.ContainsKey(IsConnectedProperty)
+                        ? GetIsConnected(info.Properties)
+                        : (bool?)null;
+                    NoteAutoConnectLink(address, aep, ReadNativeClassicConnected(address));
+                }
+                if (!ShouldHoldClassic(address) || _heldClassic.ContainsKey(address)) continue;
 
                 var dev = await BluetoothDevice.FromIdAsync(info.Id).AsTask().ConfigureAwait(false);
                 if (dev == null) continue;
@@ -846,7 +991,7 @@ namespace UnlockServer.Services
             }
             foreach (var key in _heldClassic.Keys.ToArray())
             {
-                if (!IsPinned(key))
+                if (!ShouldHoldClassic(key))
                     ReleaseHeldClassic(key);
             }
         }
@@ -856,7 +1001,11 @@ namespace UnlockServer.Services
             foreach (var key in _heldLe.Keys.ToArray())
                 ReleaseHeldLe(key);
             foreach (var key in _heldClassic.Keys.ToArray())
+            {
+                // 停止监控时保留已经打开的自动连接，只放开还没有链路的设备对象。
+                if (_classicSockets.ContainsKey(key)) continue;
                 ReleaseHeldClassic(key);
+            }
         }
 
         private void ReleaseHeldLe(string address)
@@ -1180,11 +1329,579 @@ namespace UnlockServer.Services
             catch { return false; }
         }
 
+        private void KickClassicConnectionRefresh(string[] addresses)
+        {
+            if (addresses == null || addresses.Length == 0 || !IsScanning || _isDisposed) return;
+            if (Interlocked.CompareExchange(ref _classicStateRefreshBusy, 1, 0) != 0) return;
+            var snapshot = addresses;
+            Task.Run(async () =>
+            {
+                try { await RefreshClassicConnectionAsync(snapshot).ConfigureAwait(false); }
+                finally { Interlocked.Exchange(ref _classicStateRefreshBusy, 0); }
+            });
+        }
+
+        /// <summary>
+        /// 经典音频连上时，WinRT 的 ConnectionStatus 经常仍是断开。
+        /// 这里同时读 Aep.IsConnected 和协议栈的 fConnected，任一为真即算已连接。
+        /// </summary>
+        private async Task RefreshClassicConnectionAsync(string[] addresses)
+        {
+            if (!IsScanning || _isDisposed || addresses == null) return;
+            var wanted = addresses
+                .Select(BluetoothDiscover.NormalizeAddress)
+                .Where(n => !string.IsNullOrEmpty(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (wanted.Length == 0) return;
+
+            var aep = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var found = await DeviceInformation.FindAllAsync(
+                    BluetoothDevice.GetDeviceSelectorFromPairingState(true),
+                    new[] { DeviceAddressProperty, IsConnectedProperty }).AsTask().ConfigureAwait(false);
+                if (found != null)
+                {
+                    foreach (var info in found)
+                    {
+                        var address = GetAddressFromDeviceInfo(info);
+                        if (string.IsNullOrEmpty(address)) continue;
+                        if (info.Properties == null || !info.Properties.ContainsKey(IsConnectedProperty)) continue;
+                        aep[address] = GetIsConnected(info.Properties);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"经典设备连接状态刷新失败: {ex.Message}");
+            }
+
+            if (!IsScanning || _isDisposed) return;
+            foreach (var address in wanted)
+            {
+                bool? reported = aep.TryGetValue(address, out var value) ? value : (bool?)null;
+                NoteAutoConnectLink(address, reported, ReadNativeClassicConnected(address));
+            }
+        }
+
+        private void NoteAutoConnectLink(string address, bool? aep, bool? native)
+        {
+            if (!IsAutoConnect(address)) return;
+            bool? reported = aep;
+            if (native == true) reported = true;
+            else if (reported == null) reported = native;
+            if (reported == null) return;
+            SetWatcherConnection(address, "Classic", reported.Value);
+        }
+
+        private static bool? ReadNativeClassicConnected(string address)
+        {
+            var id = ToBluetoothAddress(address);
+            if (id == 0) return null;
+            try
+            {
+                var info = new BluetoothDeviceInfo(new BluetoothAddress(id));
+                info.Refresh();
+                return info.Connected;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void ScheduleAutoConnect(string[] addresses)
+        {
+            if (!IsScanning || _isDisposed || addresses == null) return;
+            var now = DateTime.UtcNow;
+            foreach (var address in addresses)
+            {
+                if (!IsAutoConnect(address)) continue;
+                if (_audioReady.ContainsKey(address))
+                {
+                    // 启用成功后再调用一次会把正在建立的音频拆掉，所以只有确认曾经连上又断开才重来。
+                    var native = ReadNativeClassicConnected(address);
+                    var system = IsSystemConnected(address);
+                    if (native == true || system)
+                    {
+                        _audioSeenLink[address] = 1;
+                        _audioDownSince.TryRemove(address, out _);
+                        continue;
+                    }
+                    if (!_audioSeenLink.ContainsKey(address) || native != false || system)
+                        continue;
+                    if (!_audioDownSince.TryGetValue(address, out var downSince))
+                    {
+                        _audioDownSince[address] = now;
+                        continue;
+                    }
+                    if ((now - downSince).TotalSeconds < AudioDisconnectConfirmSeconds) continue;
+                    _audioReady.TryRemove(address, out _);
+                    _audioSeenLink.TryRemove(address, out _);
+                    _audioDownSince.TryRemove(address, out _);
+                }
+                else if (IsKnownNonAudio(address))
+                {
+                    if (_classicSockets.TryGetValue(address, out var link))
+                    {
+                        // 还没重新拿到设备对象时，不能把已打开的连接当成断开。
+                        if (!IsLinkDown(address, link)) continue;
+                        if ((now - link.OpenedUtc).TotalSeconds < AutoConnectRetrySeconds) continue;
+                        if (_classicSockets.TryRemove(address, out var stale))
+                            stale.Dispose();
+                    }
+                    else if (IsSystemConnected(address)) continue;
+                }
+                if (_nextConnectAttempt.TryGetValue(address, out var next) && next > now) continue;
+                if (!_connectInFlight.TryAdd(address, 1)) continue;
+                var captured = address;
+                Task.Run(() => ConnectClassicAsync(captured));
+            }
+        }
+
+        private bool IsKnownNonAudio(string address)
+        {
+            return _audioProfiles.TryGetValue(address, out var profiles) && profiles.Length == 0;
+        }
+
+        /// <summary>
+        /// 耳机要和手动点「连接」一样，同时启用音频接收和免提，声音才会马上出来。
+        /// 只拉起普通链路时，系统会先显示「已连接」，要过一会儿才补上音频。
+        /// 返回空数组表示这台设备没有这些配置，调用方再退回普通链路。
+        /// </summary>
+        private Guid[] EnableAudioProfiles(string address)
+        {
+            if (_audioProfiles.TryGetValue(address, out var cached))
+            {
+                if (cached.Length == 0) return Array.Empty<Guid>();
+                return EnableListedProfiles(address, cached, null, false);
+            }
+
+            BluetoothDeviceInfo info;
+            try
+            {
+                var id = ToBluetoothAddress(address);
+                if (id == 0) return Array.Empty<Guid>();
+                info = new BluetoothDeviceInfo(new BluetoothAddress(id));
+                info.Refresh();
+            }
+            catch (Exception ex)
+            {
+                LogConnectOnce(address, $"经典设备 {address} 读取音频配置失败: {ex.Message}");
+                return null;
+            }
+
+            IReadOnlyCollection<Guid> installed = null;
+            try { installed = info.InstalledServices; }
+            catch (Exception ex)
+            {
+                LogConnectOnce(address, $"经典设备 {address} 读取已安装服务失败: {ex.Message}");
+                return null;
+            }
+
+            if (installed != null && installed.Count > 0 && _serviceLogged.TryAdd(address, 1))
+                LogHelper.WriteLine($"经典设备 {address} 已安装服务: {string.Join("、", installed.Select(ProfileName))}");
+
+            var known = installed != null && installed.Count > 0;
+            var targets = known
+                ? SelectHeadsetProfiles(installed)
+                : new[] { AudioSinkService, HandsfreeService, HeadsetService };
+            if (known && targets.Length == 0)
+            {
+                _audioProfiles[address] = Array.Empty<Guid>();
+                return Array.Empty<Guid>();
+            }
+            return EnableListedProfiles(address, targets, info, true);
+        }
+
+        private Guid[] EnableListedProfiles(string address, Guid[] targets, BluetoothDeviceInfo info, bool cacheWhenAbsent)
+        {
+            if (info == null)
+            {
+                try
+                {
+                    var id = ToBluetoothAddress(address);
+                    if (id == 0) return null;
+                    info = new BluetoothDeviceInfo(new BluetoothAddress(id));
+                    info.Refresh();
+                }
+                catch (Exception ex)
+                {
+                    LogConnectOnce(address, $"经典设备 {address} 读取音频配置失败: {ex.Message}");
+                    return null;
+                }
+            }
+
+            var linked = IsRadioConnected(address);
+            if (!linked)
+            {
+                // 服务已经是启用时，再启用一次会立刻成功，但不会去呼叫耳机。
+                // 先关掉再打开，才会像手动点连接那样把链路拉起来。
+                LogHelper.WriteLine($"经典设备 {address} 正在连接{DescribeProfiles(targets)}");
+                foreach (var service in targets)
+                {
+                    if (SkipHeadset(service, targets)) continue;
+                    TrySetService(info, address, service, false);
+                }
+            }
+
+            var enabled = new List<Guid>();
+            var absent = 0;
+            var transient = false;
+            foreach (var service in targets)
+            {
+                if (SkipHeadset(service, enabled)) continue;
+                switch (TrySetService(info, address, service, true))
+                {
+                    case ServiceChange.Changed:
+                        enabled.Add(service);
+                        LogHelper.WriteLine($"经典设备 {address} 已启用{ProfileName(service)}");
+                        break;
+                    case ServiceChange.Already:
+                        enabled.Add(service);
+                        break;
+                    case ServiceChange.Absent:
+                        absent++;
+                        break;
+                    default:
+                        transient = true;
+                        break;
+                }
+            }
+
+            if (enabled.Count == 0)
+            {
+                if (cacheWhenAbsent && !transient && absent == targets.Length)
+                {
+                    _audioProfiles[address] = Array.Empty<Guid>();
+                    return Array.Empty<Guid>();
+                }
+                return null;
+            }
+
+            var chosen = enabled.ToArray();
+            StoreEnabledProfiles(address, chosen);
+            if (!linked && !WaitUntilRadioConnected(address, TimeSpan.FromSeconds(12)))
+            {
+                LogConnectOnce(address, $"经典设备 {address} 音频配置已打开，耳机仍未连上，稍后重试");
+                return null;
+            }
+            if (!transient)
+                _audioProfiles[address] = chosen;
+            return transient ? null : chosen;
+        }
+
+        private static bool SkipHeadset(Guid service, IEnumerable<Guid> others)
+        {
+            if (service != HeadsetService || others == null) return false;
+            foreach (var other in others)
+            {
+                if (other == HandsfreeService) return true;
+            }
+            return false;
+        }
+
+        private bool StoreEnabledProfiles(string address, Guid[] profiles)
+        {
+            lock (_scanLock)
+            {
+                if (_isDisposed || !IsAutoConnect(address)) return false;
+                _enabledProfiles[address] = profiles;
+                return true;
+            }
+        }
+
+        private bool IsRadioConnected(string address)
+        {
+            return ReadNativeClassicConnected(address) == true;
+        }
+
+        private bool WaitUntilRadioConnected(string address, TimeSpan timeout)
+        {
+            var until = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < until)
+            {
+                if (_isDisposed || !IsAutoConnect(address)) return false;
+                if (IsRadioConnected(address)) return true;
+                Thread.Sleep(500);
+            }
+            return IsRadioConnected(address);
+        }
+
+        private enum ServiceChange
+        {
+            Changed,
+            Already,
+            Absent,
+            Failed
+        }
+
+        private ServiceChange TrySetService(BluetoothDeviceInfo info, string address, Guid service, bool enable)
+        {
+            try
+            {
+                info.SetServiceState(service, enable);
+                return ServiceChange.Changed;
+            }
+            catch (Exception ex)
+            {
+                if (IsAlreadyInState(ex)) return ServiceChange.Already;
+                if (IsServiceAbsent(ex)) return ServiceChange.Absent;
+                LogConnectOnce(address, $"经典设备 {address} {(enable ? "启用" : "关闭")}{ProfileName(service)}失败: {ex.Message}");
+                return ServiceChange.Failed;
+            }
+        }
+
+        private static Guid[] SelectHeadsetProfiles(IEnumerable<Guid> installed)
+        {
+            var set = new HashSet<Guid>(installed ?? Enumerable.Empty<Guid>());
+            var list = new List<Guid>();
+            if (set.Contains(AudioSinkService)) list.Add(AudioSinkService);
+            if (set.Contains(HandsfreeService)) list.Add(HandsfreeService);
+            else if (set.Contains(HeadsetService)) list.Add(HeadsetService);
+            return list.ToArray();
+        }
+
+        private static void DisableAudioProfiles(string address, Guid[] profiles)
+        {
+            if (profiles == null || profiles.Length == 0) return;
+            var id = ToBluetoothAddress(address);
+            if (id == 0) return;
+            try
+            {
+                var info = new BluetoothDeviceInfo(new BluetoothAddress(id));
+                info.Refresh();
+                foreach (var service in profiles)
+                {
+                    try { info.SetServiceState(service, false); }
+                    catch (Exception ex)
+                    {
+                        LogHelper.WriteLine($"经典设备 {address} 断开{ProfileName(service)}失败: {ex.Message}");
+                    }
+                }
+                LogHelper.WriteLine($"经典设备 {address} 已断开{DescribeProfiles(profiles)}");
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLine($"经典设备 {address} 断开音频失败: {ex.Message}");
+            }
+        }
+
+        private static bool IsServiceAbsent(Exception ex)
+        {
+            return HasNativeCode(ex, 1060, 1168, 1169);
+        }
+
+        // 87 / E_INVALIDARG：服务已经是目标状态，不是“没有这项服务”。
+        private static bool IsAlreadyInState(Exception ex)
+        {
+            return HasNativeCode(ex, 87);
+        }
+
+        private static bool HasNativeCode(Exception ex, params int[] codes)
+        {
+            for (var current = ex; current != null; current = current.InnerException)
+            {
+                var win = current as System.ComponentModel.Win32Exception;
+                if (win != null && Array.IndexOf(codes, win.NativeErrorCode) >= 0)
+                    return true;
+                var com = current as System.Runtime.InteropServices.COMException;
+                if (com != null && Array.IndexOf(codes, com.HResult & 0xFFFF) >= 0)
+                    return true;
+            }
+            return false;
+        }
+
+        private static string ProfileName(Guid service)
+        {
+            if (service == AudioSinkService) return "音频";
+            if (service == HandsfreeService || service == HeadsetService) return "麦克风";
+            try
+            {
+                return InTheHand.Net.Bluetooth.BluetoothService.GetName(service) ?? service.ToString();
+            }
+            catch
+            {
+                return service.ToString();
+            }
+        }
+
+        private static string DescribeProfiles(Guid[] profiles)
+        {
+            var sink = false;
+            var mic = false;
+            if (profiles != null)
+            {
+                foreach (var service in profiles)
+                {
+                    if (service == AudioSinkService) sink = true;
+                    if (service == HandsfreeService || service == HeadsetService) mic = true;
+                }
+            }
+            if (sink && mic) return "麦克风和音频";
+            if (sink) return "音频";
+            if (mic) return "麦克风";
+            return "音频配置";
+        }
+
+        private async Task ConnectClassicAsync(string address)
+        {
+            StreamSocket socket = null;
+            BluetoothDevice temporary = null;
+            ClassicConnection replaced = null;
+            var stored = false;
+            try
+            {
+                if (_isDisposed || !IsAutoConnect(address)) return;
+                var audio = EnableAudioProfiles(address);
+                if (audio == null)
+                {
+                    if (!IsAutoConnect(address)) return;
+                    var count = _audioFailures.AddOrUpdate(address, 1, (_, n) => n + 1);
+                    if (count < AudioConnectAttempts)
+                    {
+                        LogConnectOnce(address, $"经典设备 {address} 音频配置未完成，稍后重试");
+                        ScheduleRetry(address);
+                        return;
+                    }
+                    LogHelper.WriteLine($"经典设备 {address} 音频配置连接失败，改为保持链路");
+                    _audioProfiles[address] = Array.Empty<Guid>();
+                }
+                else if (audio.Length > 0)
+                {
+                    _audioFailures.TryRemove(address, out _);
+                    _audioReady[address] = 1;
+                    _connectLog.TryRemove(address, out _);
+                    _nextConnectAttempt.TryRemove(address, out _);
+                    SetWatcherConnection(address, "Classic", true);
+                    LogHelper.WriteLine($"经典设备 {address} 已连接{DescribeProfiles(audio)}");
+                    return;
+                }
+                else
+                {
+                    _audioFailures.TryRemove(address, out _);
+                }
+
+                BluetoothDevice device = null;
+                _heldClassic.TryGetValue(address, out device);
+                if (device == null)
+                {
+                    var id = ToBluetoothAddress(address);
+                    if (id == 0) return;
+                    temporary = await BluetoothDevice.FromBluetoothAddressAsync(id).AsTask().ConfigureAwait(false);
+                    device = temporary;
+                }
+                if (device == null)
+                {
+                    LogConnectOnce(address, $"经典设备 {address} 无法打开，稍后重试自动连接");
+                    ScheduleRetry(address);
+                    return;
+                }
+                if (device.ConnectionStatus == BluetoothConnectionStatus.Connected || IsSystemConnected(address))
+                    return;
+
+                var services = await device.GetRfcommServicesAsync().AsTask().ConfigureAwait(false);
+                var service = services?.Services?.FirstOrDefault();
+                if (service == null)
+                {
+                    LogConnectOnce(address, $"经典设备 {address} 没有 RFCOMM 服务，无法主动连接");
+                    ScheduleRetry(address);
+                    return;
+                }
+
+                socket = new StreamSocket();
+                await socket.ConnectAsync(
+                    service.ConnectionHostName,
+                    service.ConnectionServiceName,
+                    SocketProtectionLevel.BluetoothEncryptionAllowNullAuthentication).AsTask().ConfigureAwait(false);
+
+                lock (_scanLock)
+                {
+                    if (_isDisposed || !IsAutoConnect(address)) return;
+                    _classicSockets.TryRemove(address, out replaced);
+                    _classicSockets[address] = new ClassicConnection
+                    {
+                        Socket = socket,
+                        TemporaryDevice = temporary,
+                        OpenedUtc = DateTime.UtcNow
+                    };
+                    socket = null;
+                    temporary = null;
+                    stored = true;
+                }
+                replaced?.Dispose();
+                replaced = null;
+                _connectLog.TryRemove(address, out _);
+                _nextConnectAttempt.TryRemove(address, out _);
+                LogHelper.WriteLine($"经典设备 {address} 已自动连接");
+                RefreshConnectionState(address);
+            }
+            catch (Exception ex)
+            {
+                LogConnectOnce(address, $"经典设备 {address} 自动连接失败: {ex.Message}");
+                ScheduleRetry(address);
+            }
+            finally
+            {
+                if (!stored)
+                {
+                    try { socket?.Dispose(); } catch { }
+                    try { temporary?.Dispose(); } catch { }
+                }
+                replaced?.Dispose();
+                _connectInFlight.TryRemove(address, out _);
+            }
+        }
+
+        private void ScheduleRetry(string address)
+        {
+            if (_isDisposed || !IsScanning || !IsAutoConnect(address)) return;
+            _nextConnectAttempt[address] = DateTime.UtcNow.AddSeconds(AutoConnectRetrySeconds);
+        }
+
+        private void LogConnectOnce(string address, string message)
+        {
+            if (_connectLog.TryGetValue(address, out var previous) && previous == message) return;
+            _connectLog[address] = message;
+            LogHelper.WriteLine(message);
+        }
+
+        private static ulong ToBluetoothAddress(string address)
+        {
+            var parts = (address ?? "").Split(':');
+            if (parts.Length != 6) return 0;
+            ulong value = 0;
+            for (var i = 0; i < 6; i++)
+            {
+                if (!byte.TryParse(parts[i], System.Globalization.NumberStyles.HexNumber, null, out var b))
+                    return 0;
+                value |= (ulong)b << (8 * (5 - i));
+            }
+            return value;
+        }
+
+        private sealed class ClassicConnection : IDisposable
+        {
+            public StreamSocket Socket;
+            public BluetoothDevice TemporaryDevice;
+            public DateTime OpenedUtc;
+
+            public void Dispose()
+            {
+                try { Socket?.Dispose(); } catch { }
+                try { TemporaryDevice?.Dispose(); } catch { }
+            }
+        }
+
         public void Dispose()
         {
             if (_isDisposed) return;
             _isDisposed = true;
             StopScan();
+            foreach (var link in _classicSockets.Values)
+                link.Dispose();
+            _classicSockets.Clear();
             _cleanupTimer?.Dispose();
             _keepAliveTimer?.Dispose();
             _devices.Clear();

@@ -374,7 +374,8 @@ namespace UnlockServer.ViewModels
 
         private void BoundDeviceOnPropertyChanged(object sender, PropertyChangedEventArgs e)
         {
-            if (e.PropertyName != nameof(BoundDevice.Enabled)) return;
+            if (e.PropertyName != nameof(BoundDevice.Enabled) &&
+                e.PropertyName != nameof(BoundDevice.AutoConnect)) return;
             Settings.Devices = BoundDevices.ToList();
             _configService.SaveSettings(Settings);
             SyncBoundDevicesToManager(false);

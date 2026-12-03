@@ -123,11 +123,27 @@ namespace UnlockServer.Services
         public readonly List<BluetoothDeviceModel> Devices = new List<BluetoothDeviceModel>();
         public int Users, BluetoothType, ScanSilenceSeconds;
         public bool Stall, IsRefreshing;
+        public readonly List<string> PinnedAddresses = new List<string>();
+        public readonly List<string> AutoConnectAddresses = new List<string>();
+        public readonly HashSet<string> Connected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public readonly HashSet<string> Connecting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public bool IsScanning => Users > 0;
         public void AddScanUser(bool discovery = false) { Users++; }
         public void RemoveScanUser(bool discovery = false) { Users--; }
-        public void PinAddresses(IEnumerable<string> addresses) { }
-        public bool IsAddressConnected(string address) => false;
+        public void PinAddresses(IEnumerable<string> addresses)
+        {
+            PinnedAddresses.Clear();
+            if (addresses != null) PinnedAddresses.AddRange(addresses);
+        }
+        public void SetAutoConnectAddresses(IEnumerable<string> addresses)
+        {
+            AutoConnectAddresses.Clear();
+            if (addresses != null) AutoConnectAddresses.AddRange(addresses);
+        }
+        public bool IsAddressConnected(string address) =>
+            !string.IsNullOrEmpty(address) && Connected.Contains(address);
+        public bool IsAutoConnecting(string address) =>
+            !string.IsNullOrEmpty(address) && Connecting.Contains(address);
         public bool LooksLikeScanStall() => Stall;
         public List<BluetoothDeviceModel> GetDevices() => new List<BluetoothDeviceModel>(Devices);
         public void RestartWatchers(string reason) { }

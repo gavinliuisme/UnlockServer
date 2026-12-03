@@ -11,6 +11,7 @@ namespace UnlockServer.Models
         private string _address;
         private int _bluetoothType = 2;
         private bool _enabled = true;
+        private bool _autoConnect;
         private short _rssi = -100;
         private bool _isInRange;
         private string _statusText = "等待中";
@@ -44,7 +45,10 @@ namespace UnlockServer.Models
             set
             {
                 if (SetProperty(ref _bluetoothType, value))
+                {
                     OnPropertyChanged(nameof(TypeLabel));
+                    OnPropertyChanged(nameof(IsClassic));
+                }
             }
         }
 
@@ -54,6 +58,18 @@ namespace UnlockServer.Models
             get => _enabled;
             set => SetProperty(ref _enabled, value);
         }
+
+        /// <summary>
+        /// 经典设备自动连接。默认关闭，与靠近解锁的「启用」无关。
+        /// </summary>
+        [DataMember]
+        public bool AutoConnect
+        {
+            get => _autoConnect;
+            set => SetProperty(ref _autoConnect, value);
+        }
+
+        public bool IsClassic => BluetoothType == 1;
 
         public short Rssi
         {

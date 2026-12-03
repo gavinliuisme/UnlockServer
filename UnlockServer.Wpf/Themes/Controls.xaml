@@ -242,6 +242,25 @@
             </Setter.Value>
         </Setter>
     </Style>
+
+    <!-- 经典设备自动连接：与电量同一列。有电量时留出间距，没有电量时贴住电量原来的位置。 -->
+    <Style x:Key="ClassicAutoConnectStyle" TargetType="CheckBox" BasedOn="{StaticResource ToggleSwitchStyle}">
+        <Setter Property="FontSize" Value="11"/>
+        <Setter Property="Margin" Value="0"/>
+        <Setter Property="Visibility" Value="Collapsed"/>
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding IsClassic}" Value="True">
+                <Setter Property="Visibility" Value="Visible"/>
+            </DataTrigger>
+            <MultiDataTrigger>
+                <MultiDataTrigger.Conditions>
+                    <Condition Binding="{Binding IsClassic}" Value="True"/>
+                    <Condition Binding="{Binding HasBattery}" Value="True"/>
+                </MultiDataTrigger.Conditions>
+                <Setter Property="Margin" Value="0,6,0,0"/>
+            </MultiDataTrigger>
+        </Style.Triggers>
+    </Style>
     
     <!-- 单选按钮样式 -->
     <Style x:Key="ModernRadioButtonStyle" TargetType="RadioButton">

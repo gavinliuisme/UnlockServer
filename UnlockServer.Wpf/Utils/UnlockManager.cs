@@ -110,11 +110,7 @@ namespace UnlockServer
                 }
 
                 bletype = ResolveScanType();
-                if (_bluetooth != null)
-                {
-                    _bluetooth.BluetoothType = bletype;
-                    _bluetooth.PinAddresses(_bound.Where(x => x.Enabled).Select(x => x.Address));
-                }
+                PushWatchSets();
                 LogHelper.WriteLine($"绑定设备 {_bound.Count} 台，扫描模式 {bletype}");
             }
         }
@@ -128,7 +124,7 @@ namespace UnlockServer
                 bletype = ResolveScanType();
                 _bluetooth = UnlockServer.Services.BluetoothService.Shared;
                 _bluetooth.BluetoothType = bletype;
-                _bluetooth.PinAddresses(_bound.Where(x => x.Enabled).Select(x => x.Address));
+                PushWatchSets();
                 sessionSwitchClass.SessionLockAction = () =>
                 {
                     LocalUnlock.ClearUnlockHint();
@@ -234,14 +230,43 @@ namespace UnlockServer
             }
         }
 
+        private void PushWatchSets()
+        {
+            if (_bluetooth == null) return;
+            _bluetooth.BluetoothType = bletype;
+            _bluetooth.PinAddresses(_bound.Where(x => x.Enabled).Select(x => x.Address));
+            _bluetooth.SetAutoConnectAddresses(_bound
+                .Where(x => x.BluetoothType == 1 && x.AutoConnect)
+                .Select(x => x.Address));
+        }
+
+        /// <summary>
+        /// 未启用靠近解锁的经典设备只刷新连接文字，不计入在附近，也不参与锁屏解锁。
+        /// </summary>
+        private void PublishAutoConnectOnlyStatus()
+        {
+            if (_bluetooth == null || UpdateDevicePresence == null) return;
+            foreach (var bound in _bound)
+            {
+                if (bound.BluetoothType != 1 || !bound.AutoConnect || bound.Enabled) continue;
+                var connected = _bluetooth.IsAddressConnected(bound.Address);
+                var status = connected
+                    ? "已连接"
+                    : _bluetooth.IsAutoConnecting(bound.Address) ? "正在连接" : "未连接";
+                UpdateDevicePresence(bound.Address, -100, false, status, null, 0);
+            }
+        }
+
         private int ResolveScanType()
         {
             var enabled = _bound.Where(d => d.Enabled).ToList();
-            if (enabled.Count == 0) return 0;
-            bool hasClassic = enabled.Any(d => d.BluetoothType == 1);
+            bool hasClassic = enabled.Any(d => d.BluetoothType == 1)
+                || _bound.Any(d => d.BluetoothType == 1 && d.AutoConnect);
             bool hasBle = enabled.Any(d => d.BluetoothType != 1);
             if (hasClassic && hasBle) return 0;
-            return hasClassic ? 1 : 2;
+            if (hasClassic) return 1;
+            if (hasBle) return 2;
+            return 0;
         }
 
         private void OnRssiUpdatedHandler(string address, short rssi, bool isRealRssi)
@@ -262,6 +287,7 @@ namespace UnlockServer
                 var enabled = _bound.Where(d => d.Enabled).ToList();
                 if (enabled.Count == 0)
                 {
+                    PublishAutoConnectOnlyStatus();
                     DismissPending();
                     if (LocalUnlock.ConsumeUnlockNow(out var emptySession))
                         LocalUnlock.WriteUnlockHint("away", emptySession);
@@ -336,6 +362,8 @@ namespace UnlockServer
                     }
                     UpdateDevicePresence?.Invoke(bound.Address, rssi, freshHere, status, battery, charge);
                 }
+
+                PublishAutoConnectOnlyStatus();
 
                 bool isInRange = requireAllDevices ? inRangeCount == enabled.Count : inRangeCount > 0;
                 bool freshInRange = requireAllDevices ? freshInRangeCount == enabled.Count : freshInRangeCount > 0;

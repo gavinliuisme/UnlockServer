@@ -28,6 +28,10 @@ class Program
         BluetoothService.Shared.Stall = false;
         BluetoothService.Shared.Users = 0;
         BluetoothService.Shared.BluetoothType = 2;
+        BluetoothService.Shared.PinnedAddresses.Clear();
+        BluetoothService.Shared.AutoConnectAddresses.Clear();
+        BluetoothService.Shared.Connected.Clear();
+        BluetoothService.Shared.Connecting.Clear();
         WanClient.Locks = 0;
         ToastService.Last = null;
         LocalUnlock.ClickUnlock = LocalUnlock.Available = false;
@@ -237,6 +241,48 @@ class Program
             var manager = Manager(); manager.SetBoundDevices(Array.Empty<BoundDevice>());
             LocalUnlock.ClickUnlock = true; Tick(manager);
             Assert(LocalUnlock.Hint == "away" && LocalUnlock.Requests == 0, "empty configuration swallowed click");
+        });
+        Test("disabled classic auto-connect updates status without unlocking or blocking lock", () =>
+        {
+            const string classic = "11:22:33:44:55:66";
+            var manager = Manager();
+            manager.SetBoundDevices(new[]
+            {
+                new BoundDevice { Address = Address, BluetoothType = 2, Enabled = true, Name = "Phone" },
+                new BoundDevice { Address = classic, BluetoothType = 1, Enabled = false, AutoConnect = true, Name = "Camera" }
+            });
+            Assert(BluetoothService.Shared.AutoConnectAddresses.Contains(classic), "auto-connect classic is registered beside an enabled BLE device");
+            Assert(!BluetoothService.Shared.PinnedAddresses.Contains(classic), "disabled classic is not pinned for proximity");
+            Assert(manager.bletype == 0, "auto-connect classic keeps classic enumeration beside an enabled BLE device");
+            string status = null;
+            bool near = true;
+            manager.UpdateDevicePresence = (addr, _, inRange, text, _, _) =>
+            {
+                if (!addr.Equals(classic, StringComparison.OrdinalIgnoreCase)) return;
+                status = text;
+                near = inRange;
+            };
+            BluetoothService.Shared.Connecting.Add(classic);
+            Tick(manager);
+            Assert(status == "正在连接" && !near && WanClient.Locks == 0, "connecting classic must stay out of the unlock decision");
+            BluetoothService.Shared.Connecting.Clear();
+            BluetoothService.Shared.Connected.Add(classic);
+            Tick(manager);
+            Assert(status == "已连接" && !near, "connected classic must show status without counting as nearby");
+            Expire(manager);
+            Tick(manager);
+            Assert(WanClient.Locks == 1, "disabled classic connection must not block locking");
+
+            WanClient.Locks = 0;
+            manager.SetBoundDevices(new[]
+            {
+                new BoundDevice { Address = classic, BluetoothType = 1, Enabled = false, AutoConnect = true, Name = "Camera" }
+            });
+            BluetoothService.Shared.Connected.Add(classic);
+            Tick(manager);
+            Assert(manager.bletype == 1, "auto-connect classic alone keeps classic enumeration");
+            Assert(status == "已连接" && !near && WanClient.Locks == 0 && LocalUnlock.Requests == 0,
+                "auto-connect alone must not lock or unlock");
         });
         Test("session protocol isolates requests and consumes only fresh clicks", () =>
         {

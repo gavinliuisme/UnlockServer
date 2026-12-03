@@ -262,14 +262,16 @@
                                                     <TextBlock Text="{Binding Address}" FontSize="10" Foreground="{StaticResource TextDisabledBrush}"/>
                                                 </StackPanel>
                                             </Grid>
-                                            <TextBlock Grid.Column="2"
-                                                       Text="{Binding BatteryText}"
-                                                       FontSize="12"
-                                                       FontWeight="Medium"
-                                                       Foreground="{StaticResource TextSecondaryBrush}"
-                                                       VerticalAlignment="Center"
-                                                       Margin="8,0"
-                                                       Visibility="{Binding HasBattery, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                            <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="8,0">
+                                                <TextBlock Text="{Binding BatteryText}"
+                                                           FontSize="12"
+                                                           FontWeight="Medium"
+                                                           Foreground="{StaticResource TextSecondaryBrush}"
+                                                           Visibility="{Binding HasBattery, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                <CheckBox Content="自动连接" FontSize="11" HorizontalAlignment="Left"
+                                                          IsChecked="{Binding AutoConnect}"
+                                                          Style="{StaticResource ClassicAutoConnectStyle}"/>
+                                            </StackPanel>
                                             <StackPanel Grid.Column="3" VerticalAlignment="Center" Margin="8,0">
                                                 <TextBlock Text="{Binding StatusText}" FontSize="11" HorizontalAlignment="Right">
                                                     <TextBlock.Style>
