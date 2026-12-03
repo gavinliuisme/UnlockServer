@@ -5,4 +5,5 @@ packages
 UnlockServer.Provider/Debug/
 UnlockServer.Provider/Release/
 .DS_Store
-.cursor/rules/github-proxy.mdc
+.cursor/rules/
+artifacts/
