@@ -32,6 +32,7 @@ namespace UnlockServer.Models
         private int _serverPort = 2084;
         private bool _lowBatteryNotify;
         private int _lowBatteryPercent = 20;
+        private bool _showTaskbarStatus = true;
         private List<BoundDevice> _devices = new List<BoundDevice>();
 
         /// <summary>
@@ -228,6 +229,15 @@ namespace UnlockServer.Models
         {
             get => _lowBatteryPercent;
             set => SetProperty(ref _lowBatteryPercent, value < 1 || value > 100 ? 20 : value);
+        }
+
+        /// <summary>
+        /// 在任务栏通知区左侧显示电量和附近状态。
+        /// </summary>
+        public bool ShowTaskbarStatus
+        {
+            get => _showTaskbarStatus;
+            set => SetProperty(ref _showTaskbarStatus, value);
         }
 
         public List<BoundDevice> Devices

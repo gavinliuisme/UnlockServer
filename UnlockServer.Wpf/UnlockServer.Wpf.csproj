@@ -122,7 +122,8 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="Views\ToastService.cs" />
-    <Compile Include="Views\TrayIconPainter.cs" />
+    <Compile Include="Views\TaskbarStatusText.cs" />
+    <Compile Include="Views\TaskbarStatusWindow.cs" />
     <Compile Include="Views\MessageDialog.xaml.cs">
       <DependentUpon>MessageDialog.xaml</DependentUpon>
       <SubType>Code</SubType>

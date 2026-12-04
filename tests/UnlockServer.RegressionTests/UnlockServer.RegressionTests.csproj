@@ -13,6 +13,7 @@
     <Compile Include="../../UnlockServer.Wpf/Utils/UuidBattery.cs" Link="UuidBattery.cs" />
     <Compile Include="../../UnlockServer.Wpf/Utils/RssiWindow.cs" Link="RssiWindow.cs" />
     <Compile Include="../../UnlockServer.Wpf/Utils/LowBatteryAlert.cs" Link="LowBatteryAlert.cs" />
+    <Compile Include="../../UnlockServer.Wpf/Views/TaskbarStatusText.cs" Link="TaskbarStatusText.cs" />
     <Compile Include="../../UnlockServer.Wpf/ViewModels/DeviceListViewModel.cs" Link="DeviceListViewModel.cs" />
     <Compile Include="../../UnlockServer.Wpf/ViewModels/ViewModelBase.cs" Link="ViewModelBase.cs" />
     <Compile Include="../../UnlockServer.Wpf/ViewModels/RelayCommand.cs" Link="RelayCommand.cs" />

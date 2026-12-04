@@ -822,6 +822,75 @@ class Program
             Assert(!alert.ShouldNotify("aa", true, null, 0, 20), "clearing the display does not rearm");
             Assert(!alert.ShouldNotify("aa", true, 17, 0, 20), "still quiet after the stale percent is removed");
         });
+        Test("taskbar status shows one battery and a single caption", () =>
+        {
+            TaskbarStatusText.Device[] One(int? percent, int charge, short rssi, bool enabled = true)
+            {
+                return new[]
+                {
+                    new TaskbarStatusText.Device { Enabled = enabled, Percent = percent, Charge = charge, Rssi = rssi }
+                };
+            }
+
+            var hidden = TaskbarStatusText.Describe(true, false, "监控中", true, "", 20, One(92, 0, -62));
+            Assert(!hidden.Visible && !hidden.ShowBattery, "stopped monitoring hides the window");
+            hidden = TaskbarStatusText.Describe(false, true, "监控中", true, "", 20, One(92, 0, -62));
+            Assert(!hidden.Visible, "the switch hides the window");
+            foreach (var status in new[] { "已停止", "就绪", "待设置", "正在退出" })
+            {
+                hidden = TaskbarStatusText.Describe(true, true, status, true, "", 20, One(92, 0, -62));
+                Assert(!hidden.Visible, status + " hides the window");
+            }
+
+            var named = One(92, 0, -62);
+            named[0].Name = "手环";
+            var idle = TaskbarStatusText.Describe(true, true, "监控中", true, "手环 在附近", 20, named);
+            Assert(idle.Visible && idle.ShowBattery && idle.Percent == 92 && !idle.ShowBolt
+                && idle.Color == TaskbarStatusText.BatteryColor.Normal
+                && idle.Line1 == "在附近" && idle.Line2 == "",
+                "one device drops the monitoring label, the device name and the signal");
+            var charging = TaskbarStatusText.Describe(true, true, "已锁定", true, "", 20, One(10, 1, -40));
+            Assert(charging.ShowBattery && charging.ShowBolt && charging.Color == TaskbarStatusText.BatteryColor.Charging
+                && charging.Line1 == "已锁定  在附近" && charging.Line2 == "",
+                "charging adds a bolt and keeps the locked state");
+            var full = TaskbarStatusText.Describe(true, true, "监控中", true, "", 20, One(80, 2, -40));
+            Assert(full.Color == TaskbarStatusText.BatteryColor.Full && !full.ShowBolt
+                && full.Line1 == "在附近" && full.Line2 == "" && full.Percent == 80,
+                "full charge changes color without a caption");
+            var topped = TaskbarStatusText.Describe(true, true, "监控中", true, "", 20, One(100, 0, -55));
+            Assert(topped.Percent == 100 && topped.Color == TaskbarStatusText.BatteryColor.Full && topped.Line2 == "",
+                "one hundred stays on the battery without a signal line");
+            var low = TaskbarStatusText.Describe(true, true, "监控中", true, "", 20, One(19, 0, -70));
+            Assert(low.Color == TaskbarStatusText.BatteryColor.Low && low.Line1 == "在附近" && low.Line2 == "",
+                "below the threshold is low");
+            var edge = TaskbarStatusText.Describe(true, true, "监控中", false, "", 0, One(20, 0, -70));
+            Assert(edge.Color == TaskbarStatusText.BatteryColor.Normal && edge.Line1 == "离开" && edge.Line2 == "",
+                "the threshold itself stays normal and an absent device says away");
+            var awayBattery = TaskbarStatusText.Describe(true, true, "监控中", false, "手环 不在附近", 20, One(40, 0, -40));
+            Assert(awayBattery.ShowBattery && awayBattery.Line1 == "离开" && awayBattery.Line2 == "",
+                "leaving keeps the battery and says away");
+
+            var many = TaskbarStatusText.Describe(true, true, "监控中", true, "1/2 台在附近  ·  -40 dBm", 20, new[]
+            {
+                new TaskbarStatusText.Device { Enabled = true, Percent = 10, Charge = 0, Rssi = -40 },
+                new TaskbarStatusText.Device { Enabled = true, Percent = 20, Charge = 0, Rssi = -50 }
+            });
+            Assert(many.Visible && !many.ShowBattery && many.Line1 == "1/2 在附近" && many.Line2 == "",
+                "several devices keep the nearby count");
+            var disabled = TaskbarStatusText.Describe(true, true, "监控中", true, "", 20, new[]
+            {
+                new TaskbarStatusText.Device { Enabled = false, Percent = 10, Charge = 0, Rssi = -20 },
+                new TaskbarStatusText.Device { Enabled = true, Percent = null, Charge = 0, Rssi = -66 }
+            });
+            Assert(!disabled.ShowBattery && disabled.Line1 == "在附近" && disabled.Line2 == "",
+                "a disabled battery is ignored");
+            var searching = TaskbarStatusText.Describe(true, true, "监控中", false, "正在重新寻找设备", 20, One(null, 0, -100));
+            Assert(!searching.ShowBattery && searching.Line1 == "寻找" && searching.Line2 == "", "a stalled scan says so");
+            var away = TaskbarStatusText.Describe(true, true, "监控中", false, "设备不在附近", 20, One(null, 0, -100));
+            Assert(away.Line1 == "离开" && away.Line2 == "", "no battery and out of range says away");
+            var clamped = TaskbarStatusText.Describe(true, true, "监控中", false, "", 20, One(140, 0, -100));
+            Assert(clamped.Percent == 100 && clamped.Color == TaskbarStatusText.BatteryColor.Full, "percent above 100 is capped");
+        });
         Console.WriteLine("All regression scenarios passed (OS/Bluetooth side effects simulated).");
     }
 }

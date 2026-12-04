@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Forms;
@@ -24,9 +26,9 @@ namespace UnlockServer.Views
         private readonly MainViewModel _viewModel;
         private NotifyIcon _notifyIcon;
         private System.Drawing.Icon _appTrayIcon;
-        private System.Drawing.Icon _awayTrayIcon;
-        private System.Drawing.Icon _generatedTrayIcon;
-        private string _trayIconKey;
+        private TaskbarStatusWindow _taskbarWindow;
+        private ToolStripMenuItem _taskbarWindowItem;
+        private bool _syncingTaskbarMenu;
         private readonly List<ToolStripMenuItem> _trayStatusItems = new List<ToolStripMenuItem>();
         private ToolStripSeparator _trayStatusSeparator;
         private bool _isExiting;
@@ -48,6 +50,12 @@ namespace UnlockServer.Views
 
             // 初始化系统托盘
             InitializeNotifyIcon();
+            _viewModel.Settings.PropertyChanged += (s, e) =>
+            {
+                if (e.PropertyName == nameof(AppSettings.ShowTaskbarStatus) ||
+                    e.PropertyName == nameof(AppSettings.LowBatteryPercent))
+                    UpdateTaskbarWindow();
+            };
 
             PasswordBox.Password = _viewModel.Settings.Password;
             _viewModel.Settings.PropertyChanged += Settings_PropertyChanged;
@@ -159,6 +167,18 @@ namespace UnlockServer.Views
             _trayStatusSeparator = new ToolStripSeparator();
             contextMenu.Items.Add(_trayStatusSeparator);
 
+            _taskbarWindowItem = new ToolStripMenuItem("显示任务栏窗口") { CheckOnClick = true };
+            _syncingTaskbarMenu = true;
+            _taskbarWindowItem.Checked = _viewModel.Settings.ShowTaskbarStatus;
+            _syncingTaskbarMenu = false;
+            _taskbarWindowItem.Click += (s, e) =>
+            {
+                if (_syncingTaskbarMenu) return;
+                _viewModel.Settings.ShowTaskbarStatus = _taskbarWindowItem.Checked;
+                UpdateTaskbarWindow();
+            };
+            contextMenu.Items.Add(_taskbarWindowItem);
+
             var showItem = new ToolStripMenuItem("显示主窗口");
             showItem.Click += (s, e) => ShowMainWindow();
             contextMenu.Items.Add(showItem);
@@ -184,8 +204,43 @@ namespace UnlockServer.Views
             contextMenu.Items.Add(exitItem);
 
             _notifyIcon.ContextMenuStrip = contextMenu;
+            _taskbarWindow = new TaskbarStatusWindow(ShowMainWindow, ShowTaskbarMenu, CloseTaskbarMenu);
             UpdateTrayStatus();
         }
+
+        private void ShowTaskbarMenu(System.Drawing.Point point)
+        {
+            var menu = _notifyIcon?.ContextMenuStrip;
+            if (menu == null) return;
+            var owner = NotifyIconWindow();
+            if (owner != IntPtr.Zero)
+                SetForegroundWindow(owner);
+            menu.Show(point);
+            if (owner != IntPtr.Zero)
+                PostMessage(owner, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        private bool CloseTaskbarMenu()
+        {
+            var menu = _notifyIcon?.ContextMenuStrip;
+            if (menu == null || !menu.Visible) return false;
+            menu.Close();
+            return true;
+        }
+
+        private IntPtr NotifyIconWindow()
+        {
+            if (_notifyIcon == null) return IntPtr.Zero;
+            var field = typeof(NotifyIcon).GetField("window", BindingFlags.Instance | BindingFlags.NonPublic);
+            var native = field == null ? null : field.GetValue(_notifyIcon) as NativeWindow;
+            return native == null ? IntPtr.Zero : native.Handle;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
         private string TrayStateText()
         {
@@ -247,72 +302,51 @@ namespace UnlockServer.Views
             if (tip.Length > maxTipLength)
                 tip = tip.Substring(0, maxTipLength - 1) + "…";
             _notifyIcon.Text = tip;
-            UpdateTrayIcon();
+            UpdateTaskbarWindow();
         }
 
-        private bool UseAppTrayIcon()
+        private void UpdateTaskbarWindow()
         {
-            if (!_viewModel.IsMonitoring) return true;
-            var state = _viewModel.StatusText;
-            return state == "已停止" || state == "就绪" || state == "待设置";
-        }
-
-        private string TrayIconKey()
-        {
-            if (UseAppTrayIcon()) return "app";
-            if (!_viewModel.IsDeviceInRange) return "away";
-
-            BoundDevice batteryDevice = null;
-            var batteryCount = 0;
+            if (_taskbarWindow == null) return;
+            if (_taskbarWindowItem != null && _taskbarWindowItem.Checked != _viewModel.Settings.ShowTaskbarStatus)
+            {
+                _syncingTaskbarMenu = true;
+                _taskbarWindowItem.Checked = _viewModel.Settings.ShowTaskbarStatus;
+                _syncingTaskbarMenu = false;
+            }
+            var devices = new List<TaskbarStatusText.Device>(_viewModel.BoundDevices.Count);
             foreach (var device in _viewModel.BoundDevices)
             {
-                if (device == null || !device.Enabled || !device.HasBattery) continue;
-                batteryCount++;
-                batteryDevice = device;
-                if (batteryCount > 1) break;
+                if (device == null) continue;
+                devices.Add(new TaskbarStatusText.Device
+                {
+                    Enabled = device.Enabled,
+                    Name = device.DisplayName,
+                    Percent = device.BatteryPercent,
+                    Charge = device.ChargeState,
+                    Rssi = device.Rssi
+                });
             }
-            if (batteryCount == 1)
-            {
-                var percent = batteryDevice.BatteryPercent.Value;
-                if (percent >= 100 || batteryDevice.ChargeState == 2) return "full:" + percent;
-                if (batteryDevice.ChargeState == 0) return "idle:" + percent;
-                if (batteryDevice.ChargeState == 1) return "charge:" + percent;
-            }
-            return "app";
-        }
-
-        private void UpdateTrayIcon()
-        {
-            if (_notifyIcon == null || _appTrayIcon == null) return;
-            var key = TrayIconKey();
-            if (key == _trayIconKey) return;
-            _trayIconKey = key;
-            if (key == "app" || key == "away")
-            {
-                var target = key == "away" ? AwayTrayIcon() : _appTrayIcon;
-                var previous = _generatedTrayIcon;
-                _generatedTrayIcon = null;
-                _notifyIcon.Icon = target;
-                if (previous != null) previous.Dispose();
-                return;
-            }
-
-            var created = TrayIconPainter.Create(key);
-            var old = _generatedTrayIcon;
-            _generatedTrayIcon = created;
-            _notifyIcon.Icon = created;
-            if (old != null) old.Dispose();
-        }
-
-        private System.Drawing.Icon AwayTrayIcon()
-        {
-            if (_awayTrayIcon == null)
-                _awayTrayIcon = TrayIconPainter.GrayMainColor(_appTrayIcon);
-            return _awayTrayIcon;
+            var status = TaskbarStatusText.Describe(
+                _viewModel.Settings.ShowTaskbarStatus,
+                _viewModel.IsMonitoring,
+                _viewModel.StatusText,
+                _viewModel.IsDeviceInRange,
+                _viewModel.CurrentRssi,
+                _viewModel.Settings.LowBatteryPercent,
+                devices);
+            _taskbarWindow.Apply(status);
+            if (_notifyIcon != null && !_isExiting)
+                _notifyIcon.Visible = !_taskbarWindow.IsShown;
         }
 
         private void DisposeTray()
         {
+            if (_taskbarWindow != null)
+            {
+                _taskbarWindow.Dispose();
+                _taskbarWindow = null;
+            }
             if (_notifyIcon == null) return;
             var current = _notifyIcon.Icon;
             _notifyIcon.Visible = false;
@@ -321,13 +355,6 @@ namespace UnlockServer.Views
             if (_appTrayIcon != null && !ReferenceEquals(_appTrayIcon, current))
                 _appTrayIcon.Dispose();
             _appTrayIcon = null;
-            if (_awayTrayIcon != null && !ReferenceEquals(_awayTrayIcon, current))
-                _awayTrayIcon.Dispose();
-            _awayTrayIcon = null;
-            if (_generatedTrayIcon != null && !ReferenceEquals(_generatedTrayIcon, current))
-                _generatedTrayIcon.Dispose();
-            _generatedTrayIcon = null;
-            _trayIconKey = null;
         }
 
         private void HideToTray()
@@ -335,7 +362,9 @@ namespace UnlockServer.Views
             Hide();
             if (_trayTipShown) return;
             _trayTipShown = true;
-            ToastService.Show("已放到托盘，双击图标可打开");
+            ToastService.Show(_notifyIcon != null && _notifyIcon.Visible
+                ? "已放到托盘，双击图标可打开"
+                : "已隐藏，单击任务栏状态可打开");
         }
 
         private void ShowMainWindow()
@@ -370,7 +399,7 @@ namespace UnlockServer.Views
                 LogHelper.WriteLine($"退出前清理解锁请求失败: {ex.Message}");
                 _isExiting = false;
                 IsEnabled = true;
-                _notifyIcon.Visible = true;
+                UpdateTaskbarWindow();
                 MessageDialog.ShowError("未能完成解锁请求清理，请重试退出。");
                 return;
             }
