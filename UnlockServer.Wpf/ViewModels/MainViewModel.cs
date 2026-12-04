@@ -790,7 +790,7 @@ namespace UnlockServer.ViewModels
                 device.Rssi = rssi;
                 device.IsInRange = inRange;
                 device.StatusText = status;
-                if (inRange)
+                if (inRange && (device.Enabled || batteryPercent.HasValue))
                 {
                     device.ChargeState = batteryPercent.HasValue ? chargeState : 0;
                     device.BatteryPercent = batteryPercent;

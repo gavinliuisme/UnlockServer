@@ -527,7 +527,7 @@ class Program
             LocalUnlock.ClickUnlock = true; Tick(manager);
             Assert(LocalUnlock.Hint == "away" && LocalUnlock.Requests == 0, "empty configuration swallowed click");
         });
-        Test("disabled classic auto-connect updates status without unlocking or blocking lock", () =>
+        Test("disabled classic auto-connect updates status without classic enumeration", () =>
         {
             const string classic = "11:22:33:44:55:66";
             var manager = Manager();
@@ -536,24 +536,24 @@ class Program
                 new BoundDevice { Address = Address, BluetoothType = 2, Enabled = true, Name = "Phone" },
                 new BoundDevice { Address = classic, BluetoothType = 1, Enabled = false, AutoConnect = true, Name = "Camera" }
             });
-            Assert(BluetoothService.Shared.AutoConnectAddresses.Contains(classic), "auto-connect classic is registered beside an enabled BLE device");
+            Assert(BluetoothService.Shared.AutoConnectAddresses.Contains(classic), "disabled classic still auto-connects");
             Assert(!BluetoothService.Shared.PinnedAddresses.Contains(classic), "disabled classic is not pinned for proximity");
-            Assert(manager.bletype == 0, "auto-connect classic keeps classic enumeration beside an enabled BLE device");
+            Assert(manager.bletype == 2, "disabled classic must not keep classic enumeration beside an enabled BLE device");
             string status = null;
-            bool near = true;
+            bool shownConnected = false;
             manager.UpdateDevicePresence = (addr, _, inRange, text, _, _) =>
             {
                 if (!addr.Equals(classic, StringComparison.OrdinalIgnoreCase)) return;
                 status = text;
-                near = inRange;
+                shownConnected = inRange;
             };
             BluetoothService.Shared.Connecting.Add(classic);
             Tick(manager);
-            Assert(status == "正在连接" && !near && WanClient.Locks == 0, "connecting classic must stay out of the unlock decision");
+            Assert(status == "正在连接" && !shownConnected && WanClient.Locks == 0, "connecting classic must stay out of the unlock decision");
             BluetoothService.Shared.Connecting.Clear();
             BluetoothService.Shared.Connected.Add(classic);
             Tick(manager);
-            Assert(status == "已连接" && !near, "connected classic must show status without counting as nearby");
+            Assert(status == "已连接" && shownConnected, "connected classic must show its link without joining proximity");
             Expire(manager);
             Tick(manager);
             Assert(WanClient.Locks == 1, "disabled classic connection must not block locking");
@@ -565,8 +565,8 @@ class Program
             });
             BluetoothService.Shared.Connected.Add(classic);
             Tick(manager);
-            Assert(manager.bletype == 1, "auto-connect classic alone keeps classic enumeration");
-            Assert(status == "已连接" && !near && WanClient.Locks == 0 && LocalUnlock.Requests == 0,
+            Assert(manager.bletype == 3, "auto-connect alone must not start classic enumeration");
+            Assert(status == "已连接" && WanClient.Locks == 0 && LocalUnlock.Requests == 0,
                 "auto-connect alone must not lock or unlock");
         });
         Test("session protocol isolates requests and consumes only fresh clicks", () =>
@@ -785,16 +785,16 @@ class Program
             Assert(UuidBattery.TryParse("8e6b7e54-5b6e-4b8f-9e9d-1fb17e430075", out percent, out charge)
                 && percent == 67 && charge == 0, "air uuid 67 idle");
         });
-        Test("rssi window averages the last second", () =>
+        Test("rssi window keeps the strongest sample from the last second", () =>
         {
             var now = DateTime.Now;
             var window = new RssiWindow();
-            Assert(!window.TryGetAverage(now, out _), "empty window has no average");
+            Assert(!window.TryGetStrongest(now, out _), "empty window has no sample");
             window.Add(-40, now.AddSeconds(-2));
             window.Add(-50, now);
             window.Add(-70, now);
-            Assert(window.TryGetAverage(now, out var average) && average == -60, "last second averages -50 and -70");
-            Assert(!window.TryGetAverage(now.AddSeconds(2), out _), "expired samples leave no average");
+            Assert(window.TryGetStrongest(now, out var strongest) && strongest == -50, "last second keeps -50 over -70");
+            Assert(!window.TryGetStrongest(now.AddSeconds(2), out _), "expired samples leave no value");
         });
         Test("low battery alerts once until it recovers", () =>
         {

@@ -60,7 +60,7 @@ namespace UnlockServer.Models
         }
 
         /// <summary>
-        /// 经典设备自动连接。默认关闭，与靠近解锁的「启用」无关。
+        /// 经典设备自动连接。关掉启用后仍维持连接，但不参与在场判断。
         /// </summary>
         [DataMember]
         public bool AutoConnect

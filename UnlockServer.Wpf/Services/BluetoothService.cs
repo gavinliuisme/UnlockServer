@@ -1,3 +1,5 @@
+using InTheHand.Net;
+using InTheHand.Net.Sockets;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -5,17 +7,14 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using InTheHand.Net;
 using UnlockServer.Models;
-using UnlockServer;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
-using Windows.Devices.Bluetooth.Rfcomm;
 using Windows.Devices.Enumeration;
+using Windows.Foundation;
 using Windows.Foundation.Metadata;
 using Windows.Networking.Sockets;
 using Windows.Storage.Streams;
-using InTheHand.Net.Sockets;
 
 namespace UnlockServer.Services
 {
@@ -119,7 +118,7 @@ namespace UnlockServer.Services
 
         public bool IsScanning { get; private set; }
 
-        /// <summary>0=全部 1=经典 2=BLE</summary>
+        /// <summary>0=全部 1=经典 2=BLE 3=不枚举，只保留自动连接</summary>
         public int BluetoothType
         {
             get => _bluetoothType;
@@ -559,13 +558,17 @@ namespace UnlockServer.Services
         private void SyncWatchers()
         {
             var type = EffectiveBluetoothType;
-            SyncDeviceWatcher(ref _classicWatcher, BluetoothClassicId, "Classic", type != 2);
-            SyncDeviceWatcher(ref _leWatcher, BluetoothLEId, "BLE", type != 1);
-            if (type == 1)
+            SyncDeviceWatcher(ref _classicWatcher, BluetoothClassicId, "Classic", WantsClassicEnumeration(type));
+            SyncDeviceWatcher(ref _leWatcher, BluetoothLEId, "BLE", WantsBleEnumeration(type));
+            if (!WantsBleEnumeration(type))
                 StopAdvertisementWatcher();
             else if (_advWatcher == null)
                 StartAdvertisementWatcher();
         }
+
+        private static bool WantsClassicEnumeration(int type) => type == 0 || type == 1;
+
+        private static bool WantsBleEnumeration(int type) => type == 0 || type == 2;
 
         private void SyncDeviceWatcher(ref DeviceWatcher watcher, string selector, string type, bool enabled)
         {
@@ -603,9 +606,9 @@ namespace UnlockServer.Services
                     _advWatcher.SignalStrengthFilter.InRangeThresholdInDBm = -90;
                     _advWatcher.SignalStrengthFilter.OutOfRangeThresholdInDBm = -100;
                     _advWatcher.SignalStrengthFilter.OutOfRangeTimeout = TimeSpan.FromSeconds(5);
-                    // 大于 0 时 Windows 只按间隔上报平均 RSSI，Service UUID 可能仍是进入范围时的那一包。
-                    // 充电状态因此要等缓存换掉才变。0 表示每个广播都带上自己的内容。
+                    // 每秒上报一次这段时间的平均 RSSI，避免每包都进来时弱包把设备判成离开。
                     _advWatcher.SignalStrengthFilter.SamplingInterval = TimeSpan.Zero;
+
                 }
                 catch { }
 
@@ -639,7 +642,7 @@ namespace UnlockServer.Services
         {
             lock (_scanLock)
             {
-                if (!IsScanning || _isDisposed || EffectiveBluetoothType == 1) return;
+                if (!IsScanning || _isDisposed || !WantsBleEnumeration(EffectiveBluetoothType)) return;
                 if (ElapsedSeconds(_lastAdvRestart) < RecoveryIntervalSeconds) return;
                 _lastAdvRestart = Stopwatch.GetTimestamp();
                 LogHelper.WriteLine($"恢复 BLE 广播扫描: {reason}");
@@ -659,7 +662,7 @@ namespace UnlockServer.Services
             var observedAt = args.Timestamp.UtcDateTime;
             var rssi = AverageRssi(address, args.RawSignalStrengthInDBm);
             int? battery = null;
-            var charge = 0;
+            var charge = 0;            
             var readBattery = TryReadBattery(args.Advertisement, out var percent, out charge);
             if (readBattery)
                 battery = percent;
@@ -819,18 +822,18 @@ namespace UnlockServer.Services
             {
                 if (!IsScanning || _isDisposed) return;
                 PollHeldConnections();
+                var scanType = EffectiveBluetoothType;
                 bool enumerationStopped =
-                    (EffectiveBluetoothType != 2 && WatcherStopped(_classicWatcher)) ||
-                    (EffectiveBluetoothType != 1 && WatcherStopped(_leWatcher));
+                    (WantsClassicEnumeration(scanType) && WatcherStopped(_classicWatcher)) ||
+                    (WantsBleEnumeration(scanType) && WatcherStopped(_leWatcher));
                 if (enumerationStopped && ElapsedSeconds(_lastWatcherRestart) >= RecoveryIntervalSeconds)
                 {
                     _lastWatcherRestart = Stopwatch.GetTimestamp();
                     LogHelper.WriteLine("恢复已停止的蓝牙设备枚举");
                     SyncWatchers();
                 }
-                if (EffectiveBluetoothType != 1 &&
-                    (_advWatcher == null || _advWatcher.Status == BluetoothLEAdvertisementWatcherStatus.Aborted ||
-                     _advWatcher.Status == BluetoothLEAdvertisementWatcherStatus.Stopped ||
+                if (WantsBleEnumeration(scanType) &&
+                    (AdvertisementWatcherDown(_advWatcher) ||
                      ScanSilenceSeconds >= ScanSilenceThresholdSeconds))
                     RestartAdvertisementWatcher("stopped or no advertisements");
                 if (_pinnedAttachGeneration != _scanGeneration &&
@@ -848,6 +851,12 @@ namespace UnlockServer.Services
                 ScheduleAutoConnect(autoConnect);
                 KickClassicConnectionRefresh(autoConnect);
             }
+        }
+
+        private static bool AdvertisementWatcherDown(BluetoothLEAdvertisementWatcher watcher)
+        {
+            return watcher == null || watcher.Status == BluetoothLEAdvertisementWatcherStatus.Aborted ||
+                   watcher.Status == BluetoothLEAdvertisementWatcherStatus.Stopped;
         }
 
         private static bool WatcherStopped(DeviceWatcher watcher)
@@ -1162,7 +1171,7 @@ namespace UnlockServer.Services
             var window = _rssiWindows.GetOrAdd(address, _ => new RssiWindow());
             var now = DateTime.Now;
             window.Add(rssi, now);
-            return window.TryGetAverage(now, out var average) ? average : rssi;
+            return window.TryGetStrongest(now, out var strongest) ? strongest : rssi;
         }
 
         private static bool TryReadBattery(BluetoothLEAdvertisement advertisement, out int percent, out int charge)
@@ -1203,9 +1212,9 @@ namespace UnlockServer.Services
             {
                 try
                 {
-                    if (type != 2)
+                    if (WantsClassicEnumeration(type))
                         LoadClassicPaired(generation);
-                    if (type != 1)
+                    if (WantsBleEnumeration(type))
                         LoadBlePaired(generation);
                 }
                 catch (Exception ex)
@@ -1310,13 +1319,19 @@ namespace UnlockServer.Services
 
         private void StopAdvertisementWatcher()
         {
-            var watcher = _advWatcher;
-            _advWatcher = null;
-            if (watcher == null) return;
+            StopAdvertisementWatcher(ref _advWatcher, AdvWatcher_Received);
+        }
+
+        private static void StopAdvertisementWatcher(ref BluetoothLEAdvertisementWatcher watcher,
+            TypedEventHandler<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementReceivedEventArgs> handler)
+        {
+            var current = watcher;
+            watcher = null;
+            if (current == null) return;
             try
             {
-                watcher.Received -= AdvWatcher_Received;
-                if (watcher.Status == BluetoothLEAdvertisementWatcherStatus.Started) watcher.Stop();
+                current.Received -= handler;
+                if (current.Status == BluetoothLEAdvertisementWatcherStatus.Started) current.Stop();
             }
             catch { }
         }
@@ -1327,23 +1342,31 @@ namespace UnlockServer.Services
             watcher = null;
             ClearWatcherConnections(type);
 
-            if (oldWatcher == null) return;
-            try
+            if (oldWatcher != null)
             {
-                if (oldWatcher.Status == DeviceWatcherStatus.Started ||
-                    oldWatcher.Status == DeviceWatcherStatus.EnumerationCompleted)
+                try
                 {
-                    oldWatcher.Stop();
+                    if (oldWatcher.Status == DeviceWatcherStatus.Started ||
+                        oldWatcher.Status == DeviceWatcherStatus.EnumerationCompleted)
+                    {
+                        oldWatcher.Stop();
+                    }
                 }
+                catch { }
             }
-            catch { }
+
+            if (type == "Classic" && oldWatcher != null && _autoConnect.Count > 0)
+                KickClassicConnectionRefresh(_autoConnect.ToArray());
         }
 
         private void ClearWatcherConnections(string type)
         {
             var connections = WatcherConnections(type);
-            foreach (var address in connections.Keys)
+            foreach (var address in connections.Keys.ToArray())
+            {
+                if (type == "Classic" && IsAutoConnect(address)) continue;
                 SetWatcherConnection(address, type, false);
+            }
         }
 
         private static string TypeLabel(int type)
@@ -1352,6 +1375,7 @@ namespace UnlockServer.Services
             {
                 case 0: return "全部";
                 case 2: return "BLE";
+                case 3: return "仅自动连接";
                 default: return "经典蓝牙";
             }
         }

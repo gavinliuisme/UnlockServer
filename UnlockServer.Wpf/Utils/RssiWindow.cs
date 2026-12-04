@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace UnlockServer
 {
     /// <summary>
-    /// 最近一秒的原始 RSSI。解锁读取的是这段时间的平均值。
+    /// 最近一秒的原始 RSSI。解锁读取的是这段时间里的最强值。
     /// </summary>
     public sealed class RssiWindow
     {
@@ -21,21 +21,23 @@ namespace UnlockServer
             }
         }
 
-        public bool TryGetAverage(DateTime now, out short average)
+        public bool TryGetStrongest(DateTime now, out short strongest)
         {
             lock (_gate)
             {
                 Trim(now);
                 if (_samples.Count == 0)
                 {
-                    average = 0;
+                    strongest = 0;
                     return false;
                 }
 
-                var sum = 0;
+                var best = short.MinValue;
                 foreach (var sample in _samples)
-                    sum += sample.Rssi;
-                average = (short)Math.Round(sum / (double)_samples.Count, MidpointRounding.AwayFromZero);
+                {
+                    if (sample.Rssi > best) best = sample.Rssi;
+                }
+                strongest = best;
                 return true;
             }
         }

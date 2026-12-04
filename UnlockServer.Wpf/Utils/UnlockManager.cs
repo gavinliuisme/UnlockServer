@@ -280,40 +280,23 @@ namespace UnlockServer
         private void PushWatchSets()
         {
             if (_bluetooth == null) return;
-            _bluetooth.BluetoothType = bletype;
-            _bluetooth.PinAddresses(_bound.Where(x => x.Enabled).Select(x => x.Address));
             _bluetooth.SetAutoConnectAddresses(_bound
                 .Where(x => x.BluetoothType == 1 && x.AutoConnect)
                 .Select(x => x.Address));
+            _bluetooth.PinAddresses(_bound.Where(x => x.Enabled).Select(x => x.Address));
+            _bluetooth.BluetoothType = bletype;
         }
 
-        /// <summary>
-        /// 未启用靠近解锁的经典设备只刷新连接文字，不计入在附近，也不参与锁屏解锁。
-        /// </summary>
-        private void PublishAutoConnectOnlyStatus()
-        {
-            if (_bluetooth == null || UpdateDevicePresence == null) return;
-            foreach (var bound in _bound)
-            {
-                if (bound.BluetoothType != 1 || !bound.AutoConnect || bound.Enabled) continue;
-                var connected = _bluetooth.IsAddressConnected(bound.Address);
-                var status = connected
-                    ? "已连接"
-                    : _bluetooth.IsAutoConnecting(bound.Address) ? "正在连接" : "未连接";
-                UpdateDevicePresence(bound.Address, -100, false, status, null, 0);
-            }
-        }
-
+        /// <summary>0=全部 1=经典 2=BLE 3=不枚举，只保留自动连接。</summary>
         private int ResolveScanType()
         {
             var enabled = _bound.Where(d => d.Enabled).ToList();
-            bool hasClassic = enabled.Any(d => d.BluetoothType == 1)
-                || _bound.Any(d => d.BluetoothType == 1 && d.AutoConnect);
+            bool hasClassic = enabled.Any(d => d.BluetoothType == 1);
             bool hasBle = enabled.Any(d => d.BluetoothType != 1);
             if (hasClassic && hasBle) return 0;
             if (hasClassic) return 1;
             if (hasBle) return 2;
-            return 0;
+            return 3;
         }
 
         private void OnRssiUpdatedHandler(string address, short rssi, bool isRealRssi)
@@ -334,8 +317,8 @@ namespace UnlockServer
                 var enabled = _bound.Where(d => d.Enabled).ToList();
                 if (enabled.Count == 0)
                 {
-                    PublishAutoConnectOnlyStatus();
                     DismissPending();
+                    PublishAutoConnectOnlyStatus();
                     if (LocalUnlock.ConsumeUnlockNow(out var emptySession, out var unboundClick))
                         LocalUnlock.WriteUnlockHint("away", emptySession, unboundClick);
                     return;
@@ -578,6 +561,19 @@ namespace UnlockServer
             }
         }
 
+        private void PublishAutoConnectOnlyStatus()
+        {
+            if (_bluetooth == null) return;
+            foreach (var bound in _bound)
+            {
+                if (bound.Enabled || bound.BluetoothType != 1 || !bound.AutoConnect) continue;
+                bool connected = _bluetooth.IsAddressConnected(bound.Address);
+                bool connecting = !connected && _bluetooth.IsAutoConnecting(bound.Address);
+                var status = connected ? "已连接" : connecting ? "正在连接" : "未连接";
+                UpdateDevicePresence?.Invoke(bound.Address, -100, connected, status, null, 0);
+            }
+        }
+
         public void RefreshPresenceText()
         {
             if (UpdategRssi == null) return;
@@ -604,11 +600,11 @@ namespace UnlockServer
             if (!scanHealthy && !isInRange)
                 return "正在重新寻找设备";
 
+            var battery = BatterySuffix(enabled, isInRange);
             if (enabled.Count == 1)
             {
                 var device = enabled[0];
                 var name = string.IsNullOrWhiteSpace(device.DisplayName) ? "设备" : device.DisplayName;
-                var battery = isInRange && device.HasBattery ? "  ·  " + device.BatteryText : "";
                 if (isInRange)
                     return bestRssi > -100 ? $"{name} 在附近  ·  {bestRssi} dBm{battery}" : $"{name} 在附近{battery}";
                 return $"{name} 不在附近";
@@ -616,9 +612,24 @@ namespace UnlockServer
 
             if (isInRange)
                 return bestRssi > -100
-                    ? $"{inRangeCount}/{enabled.Count} 台在附近  ·  {bestRssi} dBm"
-                    : $"{inRangeCount}/{enabled.Count} 台在附近";
+                    ? $"{inRangeCount}/{enabled.Count} 台在附近  ·  {bestRssi} dBm{battery}"
+                    : $"{inRangeCount}/{enabled.Count} 台在附近{battery}";
             return "设备不在附近";
+        }
+
+        private static string BatterySuffix(List<BoundDevice> enabled, bool isInRange)
+        {
+            if (!isInRange) return "";
+            BoundDevice batteryDevice = null;
+            var batteryCount = 0;
+            foreach (var device in enabled)
+            {
+                if (device == null || !device.HasBattery) continue;
+                batteryCount++;
+                batteryDevice = device;
+                if (batteryCount > 1) break;
+            }
+            return batteryCount == 1 ? "  ·  " + batteryDevice.BatteryText : "";
         }
 
         private bool ApplyHysteresis(string address, short rssi, bool previous)

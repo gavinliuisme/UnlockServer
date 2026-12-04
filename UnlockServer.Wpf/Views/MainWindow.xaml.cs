@@ -262,21 +262,21 @@ namespace UnlockServer.Views
             if (UseAppTrayIcon()) return "app";
             if (!_viewModel.IsDeviceInRange) return "away";
 
-            var enabled = 0;
-            BoundDevice only = null;
+            BoundDevice batteryDevice = null;
+            var batteryCount = 0;
             foreach (var device in _viewModel.BoundDevices)
             {
-                if (device == null || !device.Enabled) continue;
-                enabled++;
-                only = device;
-                if (enabled > 1) break;
+                if (device == null || !device.Enabled || !device.HasBattery) continue;
+                batteryCount++;
+                batteryDevice = device;
+                if (batteryCount > 1) break;
             }
-            if (enabled == 1 && only.HasBattery)
+            if (batteryCount == 1)
             {
-                var percent = only.BatteryPercent.Value;
-                if (percent >= 100 || only.ChargeState == 2) return "full:" + percent;
-                if (only.ChargeState == 0) return "idle:" + percent;
-                if (only.ChargeState == 1) return "charge:" + percent;
+                var percent = batteryDevice.BatteryPercent.Value;
+                if (percent >= 100 || batteryDevice.ChargeState == 2) return "full:" + percent;
+                if (batteryDevice.ChargeState == 0) return "idle:" + percent;
+                if (batteryDevice.ChargeState == 1) return "charge:" + percent;
             }
             return "app";
         }
