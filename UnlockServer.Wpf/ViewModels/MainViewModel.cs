@@ -154,6 +154,7 @@ namespace UnlockServer.ViewModels
         {
             _configService = ConfigService.Instance;
             _settings = settings;
+            LogHelper.Enabled = _settings.EnableLog;
             _confirmedAutoStart = _settings.AutoStart;
 
             if (string.IsNullOrEmpty(_settings.Username))
@@ -215,6 +216,15 @@ namespace UnlockServer.ViewModels
             {
                 OnPropertyChanged(nameof(CanTestUnlock));
                 CommandManager.InvalidateRequerySuggested();
+            }
+            if (e.PropertyName == nameof(AppSettings.EnableLog))
+            {
+                if (!Settings.EnableLog && LogHelper.Enabled)
+                    LogHelper.WriteLine("已关闭日志");
+                var opening = Settings.EnableLog && !LogHelper.Enabled;
+                LogHelper.Enabled = Settings.EnableLog;
+                if (opening)
+                    LogHelper.WriteLine("已打开日志");
             }
             if (e.PropertyName == nameof(AppSettings.AutoStart))
             {
@@ -790,12 +800,22 @@ namespace UnlockServer.ViewModels
                 device.Rssi = rssi;
                 device.IsInRange = inRange;
                 device.StatusText = status;
-                if (inRange && (device.Enabled || batteryPercent.HasValue))
+                if (HasLeft(status))
+                {
+                    device.ChargeState = 0;
+                    device.BatteryPercent = null;
+                }
+                else if (inRange && (device.Enabled || batteryPercent.HasValue))
                 {
                     device.ChargeState = batteryPercent.HasValue ? chargeState : 0;
                     device.BatteryPercent = batteryPercent;
                 }
             }));
+        }
+
+        private static bool HasLeft(string status)
+        {
+            return status == "已离开" || status == "不在附近";
         }
 
         private void OnBatteryObserved(string address, int? percent, int chargeState)
@@ -806,7 +826,7 @@ namespace UnlockServer.ViewModels
                 if (!IsMonitoring || version != _monitorVersion) return;
                 var device = BoundDevices.FirstOrDefault(d =>
                     address.Equals(d.NormalizedAddress, StringComparison.OrdinalIgnoreCase));
-                if (device == null) return;
+                if (device == null || (HasLeft(device.StatusText) && percent.HasValue)) return;
                 device.ChargeState = percent.HasValue ? chargeState : 0;
                 device.BatteryPercent = percent;
                 _unlockManager?.RefreshPresenceText();

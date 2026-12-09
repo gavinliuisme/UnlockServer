@@ -17,6 +17,7 @@ namespace UnlockServer
             if (e.Args.Length > 0 &&
                 string.Equals(e.Args[0], LocalUnlock.InstallArg, StringComparison.OrdinalIgnoreCase))
             {
+                ApplySavedLogSetting();
                 Environment.Exit(LocalUnlock.RunElevatedInstall());
                 return;
             }
@@ -24,6 +25,7 @@ namespace UnlockServer
             if (e.Args.Length > 0 &&
                 string.Equals(e.Args[0], LocalUnlock.UninstallArg, StringComparison.OrdinalIgnoreCase))
             {
+                ApplySavedLogSetting();
                 Environment.Exit(LocalUnlock.RunElevatedUninstall());
                 return;
             }
@@ -52,6 +54,7 @@ namespace UnlockServer
                 return;
             }
 
+            LogHelper.Enabled = settings.EnableLog;
             LocalUnlock.EnsureInstalled();
 
             // 全局异常处理
@@ -61,6 +64,17 @@ namespace UnlockServer
             base.OnStartup(e);
             MainWindow = new MainWindow(settings);
             MainWindow.Show();
+        }
+
+        private static void ApplySavedLogSetting()
+        {
+            try
+            {
+                LogHelper.Enabled = ConfigService.Instance.LoadSettings().EnableLog;
+            }
+            catch
+            {
+            }
         }
 
         private static AppSettings LoadStartupSettings()

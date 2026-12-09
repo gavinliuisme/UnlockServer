@@ -33,6 +33,7 @@ namespace UnlockServer.Models
         private bool _lowBatteryNotify;
         private int _lowBatteryPercent = 20;
         private bool _showTaskbarStatus = true;
+        private bool _enableLog = true;
         private List<BoundDevice> _devices = new List<BoundDevice>();
 
         /// <summary>
@@ -238,6 +239,15 @@ namespace UnlockServer.Models
         {
             get => _showTaskbarStatus;
             set => SetProperty(ref _showTaskbarStatus, value);
+        }
+
+        /// <summary>
+        /// 把运行记录写入 Logs 目录。
+        /// </summary>
+        public bool EnableLog
+        {
+            get => _enableLog;
+            set => SetProperty(ref _enableLog, value);
         }
 
         public List<BoundDevice> Devices

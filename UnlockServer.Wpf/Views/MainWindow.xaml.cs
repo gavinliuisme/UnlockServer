@@ -28,6 +28,7 @@ namespace UnlockServer.Views
         private System.Drawing.Icon _appTrayIcon;
         private TaskbarStatusWindow _taskbarWindow;
         private ToolStripMenuItem _taskbarWindowItem;
+        private ToolStripMenuItem _logItem;
         private bool _syncingTaskbarMenu;
         private readonly List<ToolStripMenuItem> _trayStatusItems = new List<ToolStripMenuItem>();
         private ToolStripSeparator _trayStatusSeparator;
@@ -179,6 +180,17 @@ namespace UnlockServer.Views
             };
             contextMenu.Items.Add(_taskbarWindowItem);
 
+            _logItem = new ToolStripMenuItem("记录日志") { CheckOnClick = true };
+            _syncingTaskbarMenu = true;
+            _logItem.Checked = _viewModel.Settings.EnableLog;
+            _syncingTaskbarMenu = false;
+            _logItem.Click += (s, e) =>
+            {
+                if (_syncingTaskbarMenu) return;
+                _viewModel.Settings.EnableLog = _logItem.Checked;
+            };
+            contextMenu.Items.Add(_logItem);
+
             var showItem = new ToolStripMenuItem("显示主窗口");
             showItem.Click += (s, e) => ShowMainWindow();
             contextMenu.Items.Add(showItem);
@@ -302,6 +314,12 @@ namespace UnlockServer.Views
             if (tip.Length > maxTipLength)
                 tip = tip.Substring(0, maxTipLength - 1) + "…";
             _notifyIcon.Text = tip;
+            if (_logItem != null && _logItem.Checked != _viewModel.Settings.EnableLog)
+            {
+                _syncingTaskbarMenu = true;
+                _logItem.Checked = _viewModel.Settings.EnableLog;
+                _syncingTaskbarMenu = false;
+            }
             UpdateTaskbarWindow();
         }
 

@@ -23,10 +23,9 @@ namespace UnlockServer.Views
         private const int LwaColorKey = 0x1;
         private const int SwHide = 0;
         private const int SwShowNoActivate = 4;
-        private const int SwpNoSize = 0x0001;
-        private const int SwpNoMove = 0x0002;
-        private const int SwpNoRedraw = 0x0008;
+        private const int SwpNoZOrder = 0x0004;
         private const int SwpNoActivate = 0x0010;
+        private const uint SrcCopy = 0x00CC0020;
         private const int SwpShowWindow = 0x0040;
         private const uint WmDestroy = 0x0002;
         private const uint WmTimer = 0x0113;
@@ -62,6 +61,9 @@ namespace UnlockServer.Views
         private int _shownX;
         private int _shownWidth;
         private int _shownHeight;
+        private int _cachedWidth;
+        private int _cachedHeight;
+        private string _cachedWidthKey;
         private bool _disposed;
 
         public bool IsShown => _shown;
@@ -99,6 +101,7 @@ namespace UnlockServer.Views
             _reported = model ?? new TaskbarStatusText.Model { Line1 = "", Line2 = "" };
             if (_reported.Line1 == null) _reported.Line1 = "";
             if (_reported.Line2 == null) _reported.Line2 = "";
+            var previous = _model;
             if (_reported.ShowBattery)
             {
                 _holdBattery = true;
@@ -108,7 +111,19 @@ namespace UnlockServer.Views
                 _holdUntilUtc = DateTime.UtcNow.AddSeconds(3);
             }
             Compose();
-            Place(true);
+            Place(!Same(previous, _model));
+        }
+
+        private static bool Same(TaskbarStatusText.Model left, TaskbarStatusText.Model right)
+        {
+            if (left == null || right == null) return left == right;
+            return left.Visible == right.Visible
+                && left.ShowBattery == right.ShowBattery
+                && left.ShowBolt == right.ShowBolt
+                && left.Percent == right.Percent
+                && left.Color == right.Color
+                && left.Line1 == right.Line1
+                && left.Line2 == right.Line2;
         }
 
         private void Compose()
@@ -216,26 +231,42 @@ namespace UnlockServer.Views
                 forcePaint = true;
             }
             int height = client.Bottom - client.Top;
-            int width;
-            using (var bitmap = new Bitmap(1, 1))
-            using (var graphics = Graphics.FromImage(bitmap))
-                width = MeasureWidth(graphics, height);
-            if (width < 1) width = 1;
+            int width = WidthFor(height);
 
             var origin = new POINT();
             ClientToScreen(taskbar, ref origin);
             int x = trayRect.Left - origin.X - width - Math.Max(2, height / 16);
             if (x < 0) x = 0;
 
-            if (_shown && _shownX == x && _shownWidth == width && _shownHeight == height)
-                SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoRedraw);
-            else
-                SetWindowPos(_hwnd, IntPtr.Zero, x, 0, width, height, SwpNoActivate | SwpShowWindow);
+            var geometrySame = _shown && _shownX == x && _shownWidth == width && _shownHeight == height;
+            if (!geometrySame)
+            {
+                var flags = (uint)(SwpNoActivate | SwpNoZOrder);
+                if (!_shown) flags |= SwpShowWindow;
+                SetWindowPos(_hwnd, IntPtr.Zero, x, 0, width, height, flags);
+            }
+            if (forcePaint)
+                InvalidateRect(_hwnd, IntPtr.Zero, false);
             _shown = true;
             _shownX = x;
             _shownWidth = width;
             _shownHeight = height;
-            if (forcePaint) InvalidateRect(_hwnd, IntPtr.Zero, false);
+        }
+
+        private int WidthFor(int height)
+        {
+            var key = (_model.Line1 ?? "") + "\n" + (_model.ShowBattery ? "1" : "0") + (_model.ShowBolt ? "1" : "0");
+            if (_cachedWidth > 0 && _cachedHeight == height && _cachedWidthKey == key)
+                return _cachedWidth;
+            int width;
+            using (var bitmap = new Bitmap(1, 1))
+            using (var graphics = Graphics.FromImage(bitmap))
+                width = MeasureWidth(graphics, height);
+            if (width < 1) width = 1;
+            _cachedWidth = width;
+            _cachedHeight = height;
+            _cachedWidthKey = key;
+            return width;
         }
 
         private void Paint(IntPtr hdc)
@@ -244,11 +275,24 @@ namespace UnlockServer.Views
             GetClientRect(_hwnd, out rect);
             int width = Math.Max(1, rect.Right - rect.Left);
             int height = Math.Max(1, rect.Bottom - rect.Top);
-            using (var graphics = Graphics.FromHdc(hdc))
+            var memory = CreateCompatibleDC(hdc);
+            var bitmap = CreateCompatibleBitmap(hdc, width, height);
+            var previous = SelectObject(memory, bitmap);
+            try
             {
-                graphics.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit;
-                graphics.Clear(Color.FromArgb(255, 0, 255));
-                Draw(graphics, width, height, _themeKnown && _lightTheme);
+                using (var graphics = Graphics.FromHdc(memory))
+                {
+                    graphics.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit;
+                    graphics.Clear(Color.FromArgb(255, 0, 255));
+                    Draw(graphics, width, height, _themeKnown && _lightTheme);
+                }
+                BitBlt(hdc, 0, 0, width, height, memory, 0, 0, SrcCopy);
+            }
+            finally
+            {
+                if (previous != IntPtr.Zero) SelectObject(memory, previous);
+                DeleteObject(bitmap);
+                DeleteDC(memory);
             }
         }
 
@@ -287,7 +331,7 @@ namespace UnlockServer.Views
                     }
                 }
                 var percentText = _model.Percent.ToString();
-                using (var digitFont = new Font("Segoe UI", FitDigitFont(graphics, layout.Inner, percentText), FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var digitFont = new Font("Segoe UI", FitDigitFont(graphics, layout.Inner, percentText) + 2, FontStyle.Bold, GraphicsUnit.Pixel))
                 using (var digitFormat = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     DrawOutlined(graphics, percentText, digitFont, layout.Inner, digitFormat, Color.White, Color.FromArgb(20, 20, 20));
             }
@@ -622,8 +666,9 @@ namespace UnlockServer.Views
             if (msg == WmMouseActivate) return new IntPtr(MaNoActivate);
             if (msg == WmTimer)
             {
+                var previous = _model;
                 Compose();
-                Place(false);
+                Place(!Same(previous, _model));
                 return IntPtr.Zero;
             }
             if (msg == WmPaint)
@@ -818,6 +863,18 @@ namespace UnlockServer.Views
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr LoadCursor(IntPtr hInstance, IntPtr lpCursorName);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int cx, int cy);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool BitBlt(IntPtr hdc, int x, int y, int cx, int cy, IntPtr hdcSrc, int x1, int y1, uint rop);
 
         [DllImport("gdi32.dll")]
         private static extern IntPtr CreateSolidBrush(int color);

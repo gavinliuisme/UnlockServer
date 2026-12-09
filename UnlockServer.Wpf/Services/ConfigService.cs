@@ -83,6 +83,7 @@ namespace UnlockServer.Services
             settings.LowBatteryPercent = LowBatteryAlert.NormalizeThreshold(
                 OperateIniFile.ReadIniInt("setting", "lowbatterypercent", 20));
             settings.ShowTaskbarStatus = OperateIniFile.ReadIniInt("setting", "taskbarstatus", 1) == 1;
+            settings.EnableLog = OperateIniFile.ReadIniInt("setting", "log", 1) == 1;
 
             settings.Devices = LoadBindings(devicesPath, settings.DeviceAddress, settings.BluetoothType);
         }
@@ -152,7 +153,8 @@ namespace UnlockServer.Services
                 WriteNumber("localunlock", settings.UseLocalUnlock ? 1 : 0) &&
                 WriteNumber("lowbattery", settings.LowBatteryNotify ? 1 : 0) &&
                 WriteNumber("lowbatterypercent", LowBatteryAlert.NormalizeThreshold(settings.LowBatteryPercent)) &&
-                WriteNumber("taskbarstatus", settings.ShowTaskbarStatus ? 1 : 0);
+                WriteNumber("taskbarstatus", settings.ShowTaskbarStatus ? 1 : 0) &&
+                WriteNumber("log", settings.EnableLog ? 1 : 0);
         }
 
         /// <summary>

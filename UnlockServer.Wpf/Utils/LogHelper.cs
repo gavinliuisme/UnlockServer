@@ -16,6 +16,11 @@ namespace UnlockServer
         private static readonly int maxLogFileLines = 10000;
         private static int currentLineCount = 0;
 
+        /// <summary>
+        /// 为 false 时不再写日志文件。
+        /// </summary>
+        public static bool Enabled { get; set; } = true;
+
         private static void InitializeLineCount()
         {
             try
@@ -37,6 +42,7 @@ namespace UnlockServer
 
         public static void WriteLine(string message)
         {
+            if (!Enabled) return;
             var now = DateTime.Now;
             string logMessage = $"[{now:yyyy-MM-dd HH:mm:ss}] {message}";
 
