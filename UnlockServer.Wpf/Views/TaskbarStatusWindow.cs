@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace UnlockServer.Views
 {
@@ -23,8 +24,11 @@ namespace UnlockServer.Views
         private const int LwaColorKey = 0x1;
         private const int SwHide = 0;
         private const int SwShowNoActivate = 4;
+        private const int SwpNoSize = 0x0001;
+        private const int SwpNoMove = 0x0002;
         private const int SwpNoZOrder = 0x0004;
         private const int SwpNoActivate = 0x0010;
+        private const uint MsgfltAdd = 1;
         private const uint SrcCopy = 0x00CC0020;
         private const int SwpShowWindow = 0x0040;
         private const uint WmDestroy = 0x0002;
@@ -41,6 +45,25 @@ namespace UnlockServer.Views
         private static readonly WndProc DelegateProc = Dispatch;
         private static readonly System.Collections.Generic.Dictionary<IntPtr, TaskbarStatusWindow> Live =
             new System.Collections.Generic.Dictionary<IntPtr, TaskbarStatusWindow>();
+        private static readonly System.Collections.Generic.HashSet<string> ShellChrome =
+            new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+            {
+                "TrayNotifyWnd",
+                "TrayClockWClass",
+                "SysPager",
+                "ToolbarWindow32",
+                "Button",
+                "Start",
+                "TrayButton",
+                "TrayDummySearchControl",
+                "ReBarWindow32",
+                "MSTaskSwWClass",
+                "MSTaskListWClass",
+                "Windows.UI.Composition.DesktopWindowContentBridge",
+                "Windows.UI.Input.InputSite.WindowClass",
+                "Windows.UI.Core.CoreWindow",
+                "WorkerW"
+            };
         private static bool _classReady;
         private static IntPtr _classModule;
         private static IntPtr _colorBrush;
@@ -51,6 +74,8 @@ namespace UnlockServer.Views
         private readonly Action _open;
         private readonly Action<Point> _menu;
         private readonly Func<bool> _closeMenu;
+        private readonly uint _taskbarCreated;
+        private IntPtr _host;
         private IntPtr _hwnd;
         private IntPtr _parent;
         private TaskbarStatusText.Model _model = new TaskbarStatusText.Model { Line1 = "", Line2 = "" };
@@ -66,7 +91,7 @@ namespace UnlockServer.Views
         private string _cachedWidthKey;
         private bool _disposed;
 
-        public bool IsShown => _shown;
+        public bool IsShown => _shown && Alive(_hwnd);
         private TaskbarStatusText.Model _reported = new TaskbarStatusText.Model { Line1 = "", Line2 = "" };
         private bool _holdBattery;
         private int _holdPercent;
@@ -82,22 +107,16 @@ namespace UnlockServer.Views
             _menu = menu;
             _closeMenu = closeMenu;
             EnsureClass();
-            _hwnd = CreateWindowEx(
-                WsExToolWindow | WsExNoActivate | WsExLayered,
-                "UnlockServerTaskbarStatus",
-                "UnlockServerTaskbarStatus",
-                WsPopup | WsClipSiblings,
-                0, 0, 1, 1,
-                IntPtr.Zero, IntPtr.Zero, _classModule, IntPtr.Zero);
-            if (_hwnd == IntPtr.Zero) return;
-            Live[_hwnd] = this;
-            ApplyColorKey();
-            SetTimer(_hwnd, new IntPtr(TimerId), 1000, IntPtr.Zero);
+            _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+            if (_taskbarCreated != 0)
+                ChangeWindowMessageFilter(_taskbarCreated, MsgfltAdd);
+            CreateHost();
+            CreateWidget();
         }
 
         public void Apply(TaskbarStatusText.Model model)
         {
-            if (_disposed || _hwnd == IntPtr.Zero) return;
+            if (_disposed) return;
             _reported = model ?? new TaskbarStatusText.Model { Line1 = "", Line2 = "" };
             if (_reported.Line1 == null) _reported.Line1 = "";
             if (_reported.Line2 == null) _reported.Line2 = "";
@@ -153,10 +172,76 @@ namespace UnlockServer.Views
             _model = shown;
         }
 
+        private static bool Alive(IntPtr hwnd)
+        {
+            return hwnd != IntPtr.Zero && IsWindow(hwnd);
+        }
+
+        private void CreateHost()
+        {
+            _host = CreateWindowEx(
+                WsExToolWindow | WsExNoActivate,
+                "UnlockServerTaskbarStatus",
+                "UnlockServerTaskbarHost",
+                WsPopup,
+                0, 0, 0, 0,
+                IntPtr.Zero, IntPtr.Zero, _classModule, IntPtr.Zero);
+            if (_host == IntPtr.Zero)
+            {
+                LogHelper.WriteLine("任务栏窗口：宿主窗口创建失败");
+                return;
+            }
+            Live[_host] = this;
+            SetTimer(_host, new IntPtr(TimerId), 1000, IntPtr.Zero);
+        }
+
+        private void CreateWidget()
+        {
+            _hwnd = CreateWindowEx(
+                WsExToolWindow | WsExNoActivate | WsExLayered,
+                "UnlockServerTaskbarStatus",
+                "UnlockServerTaskbarStatus",
+                WsPopup | WsClipSiblings,
+                0, 0, 1, 1,
+                IntPtr.Zero, IntPtr.Zero, _classModule, IntPtr.Zero);
+            if (_hwnd == IntPtr.Zero) return;
+            Live[_hwnd] = this;
+            ApplyColorKey();
+            if (_host == IntPtr.Zero)
+                SetTimer(_hwnd, new IntPtr(TimerId), 1000, IntPtr.Zero);
+        }
+
+        private void ForgetWidget()
+        {
+            if (_hwnd != IntPtr.Zero)
+                Live.Remove(_hwnd);
+            _hwnd = IntPtr.Zero;
+            _parent = IntPtr.Zero;
+            _shown = false;
+        }
+
+        private bool EnsureWidget()
+        {
+            if (_disposed) return false;
+            if (Alive(_hwnd)) return true;
+            ForgetWidget();
+            CreateWidget();
+            if (_hwnd == IntPtr.Zero) return false;
+            Note("已重新创建任务栏窗口");
+            return true;
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
+            if (_host != IntPtr.Zero)
+            {
+                KillTimer(_host, new IntPtr(TimerId));
+                Live.Remove(_host);
+                DestroyWindow(_host);
+                _host = IntPtr.Zero;
+            }
             if (_hwnd == IntPtr.Zero) return;
             KillTimer(_hwnd, new IntPtr(TimerId));
             Live.Remove(_hwnd);
@@ -166,13 +251,14 @@ namespace UnlockServer.Views
 
         private void Place(bool forcePaint)
         {
-            if (_disposed || _hwnd == IntPtr.Zero) return;
+            if (_disposed) return;
             if (_model == null || !_model.Visible)
             {
-                if (_shown) ShowWindow(_hwnd, SwHide);
+                if (_shown && Alive(_hwnd)) ShowWindow(_hwnd, SwHide);
                 _shown = false;
                 return;
             }
+            if (!EnsureWidget()) return;
 
             var taskbar = FindWindow("Shell_TrayWnd", null);
             if (taskbar == IntPtr.Zero || !IsWindow(taskbar))
@@ -235,22 +321,85 @@ namespace UnlockServer.Views
 
             var origin = new POINT();
             ClientToScreen(taskbar, ref origin);
-            int x = trayRect.Left - origin.X - width - Math.Max(2, height / 16);
-            if (x < 0) x = 0;
+            int gap = Math.Max(2, height / 16);
+            int x = PlaceX(taskbar, bar, trayRect, width, gap, origin.X);
 
             var geometrySame = _shown && _shownX == x && _shownWidth == width && _shownHeight == height;
-            if (!geometrySame)
-            {
-                var flags = (uint)(SwpNoActivate | SwpNoZOrder);
-                if (!_shown) flags |= SwpShowWindow;
-                SetWindowPos(_hwnd, IntPtr.Zero, x, 0, width, height, flags);
-            }
-            if (forcePaint)
+            var flags = (uint)SwpNoActivate;
+            if (geometrySame)
+                flags |= (uint)(SwpNoMove | SwpNoSize);
+            else if (!_shown)
+                flags |= SwpShowWindow;
+            // Windows 11 任务栏有一层铺满的合成窗口。不提到它上面，窗口还在但看不见。
+            SetWindowPos(_hwnd, IntPtr.Zero, geometrySame ? 0 : x, 0, geometrySame ? 0 : width, geometrySame ? 0 : height, flags);
+            if (forcePaint || !geometrySame)
                 InvalidateRect(_hwnd, IntPtr.Zero, false);
             _shown = true;
             _shownX = x;
             _shownWidth = width;
             _shownHeight = height;
+        }
+
+        // 通知区左边可能还有别的任务栏窗口。从通知区左缘往左排，碰到就再往左让开。
+        private int PlaceX(IntPtr taskbar, RECT bar, RECT trayRect, int width, int gap, int originX)
+        {
+            int right = trayRect.Left - gap;
+            var blockers = new System.Collections.Generic.List<RECT>();
+            EnumChildProc collect = (child, param) =>
+            {
+                RECT rect;
+                if (child == _hwnd || !IsWindowVisible(child) || IsShellChrome(child))
+                    return true;
+                if (!GetWindowRect(child, out rect))
+                    return true;
+                int span = rect.Right - rect.Left;
+                int tall = rect.Bottom - rect.Top;
+                int barWidth = bar.Right - bar.Left;
+                if (span < 8 || tall < 8)
+                    return true;
+                if (barWidth > 0 && span * 4 >= barWidth * 3)
+                    return true;
+                if (rect.Bottom <= bar.Top || rect.Top >= bar.Bottom)
+                    return true;
+                if (rect.Left >= trayRect.Left || rect.Right <= bar.Left)
+                    return true;
+                blockers.Add(rect);
+                return true;
+            };
+            EnumChildWindows(taskbar, collect, IntPtr.Zero);
+
+            for (int pass = 0; pass < 16; pass++)
+            {
+                bool moved = false;
+                int left = right - width;
+                for (int i = 0; i < blockers.Count; i++)
+                {
+                    var rect = blockers[i];
+                    if (rect.Right <= left || rect.Left >= right)
+                        continue;
+                    int next = rect.Left - gap;
+                    if (next < right)
+                    {
+                        right = next;
+                        left = right - width;
+                        moved = true;
+                    }
+                }
+                if (!moved)
+                    break;
+            }
+
+            int x = right - width - originX;
+            if (x < 0) x = 0;
+            return x;
+        }
+
+        private static bool IsShellChrome(IntPtr hwnd)
+        {
+            var name = new StringBuilder(256);
+            if (GetClassName(hwnd, name, name.Capacity) <= 0)
+                return false;
+            return ShellChrome.Contains(name.ToString());
         }
 
         private int WidthFor(int height)
@@ -662,6 +811,8 @@ namespace UnlockServer.Views
 
         private IntPtr OnMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
         {
+            if (hwnd == _host)
+                return OnHostMessage(hwnd, msg, wParam, lParam);
             if (msg == WmEraseBkgnd) return new IntPtr(1);
             if (msg == WmMouseActivate) return new IntPtr(MaNoActivate);
             if (msg == WmTimer)
@@ -712,6 +863,34 @@ namespace UnlockServer.Views
                     ClientToScreen(hwnd, ref point);
                     _menu(new Point(point.X, point.Y));
                 }
+                return IntPtr.Zero;
+            }
+            if (msg == WmDestroy)
+            {
+                Live.Remove(hwnd);
+                if (!_disposed && hwnd == _hwnd)
+                    ForgetWidget();
+                return IntPtr.Zero;
+            }
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+        }
+
+        private IntPtr OnHostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+        {
+            if (_taskbarCreated != 0 && msg == _taskbarCreated)
+            {
+                Note("任务栏已重建");
+                _parent = IntPtr.Zero;
+                _shown = false;
+                Compose();
+                Place(true);
+                return IntPtr.Zero;
+            }
+            if (msg == WmTimer)
+            {
+                var previous = _model;
+                Compose();
+                Place(!Same(previous, _model));
                 return IntPtr.Zero;
             }
             if (msg == WmDestroy)
@@ -791,6 +970,8 @@ namespace UnlockServer.Views
 
         private delegate IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
 
+        private delegate bool EnumChildProc(IntPtr hwnd, IntPtr lParam);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern ushort RegisterClass(ref WNDCLASS lpWndClass);
 
@@ -799,10 +980,22 @@ namespace UnlockServer.Views
             int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessage(string lpString);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool ChangeWindowMessageFilter(uint message, uint dwFlag);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string className, string windowName);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr parent, EnumChildProc callback, IntPtr param);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int count);
 
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -827,6 +1020,9 @@ namespace UnlockServer.Views
 
         [DllImport("user32.dll")]
         private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);

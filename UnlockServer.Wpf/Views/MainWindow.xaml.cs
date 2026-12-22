@@ -216,6 +216,7 @@ namespace UnlockServer.Views
             contextMenu.Items.Add(exitItem);
 
             _notifyIcon.ContextMenuStrip = contextMenu;
+            AllowTaskbarCreatedMessage();
             _taskbarWindow = new TaskbarStatusWindow(ShowMainWindow, ShowTaskbarMenu, CloseTaskbarMenu);
             UpdateTrayStatus();
         }
@@ -253,6 +254,19 @@ namespace UnlockServer.Views
 
         [DllImport("user32.dll")]
         private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessage(string lpString);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool ChangeWindowMessageFilter(uint message, uint dwFlag);
+
+        private static void AllowTaskbarCreatedMessage()
+        {
+            var message = RegisterWindowMessage("TaskbarCreated");
+            if (message != 0)
+                ChangeWindowMessageFilter(message, 1);
+        }
 
         private string TrayStateText()
         {
